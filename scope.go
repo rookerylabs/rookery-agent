@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -191,20 +192,28 @@ func (s *Scope) DaemonReload(ctx context.Context) error {
 
 // ---- podman (own socket) ---------------------------------------------------
 
-func (s *Scope) podGet(ctx context.Context, path string, out any) error {
+func (s *Scope) podGetRaw(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://d/v5.0.0/libpod"+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := s.pod.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("podman GET %s: %s", path, resp.Status)
+		return nil, fmt.Errorf("podman GET %s: %s", path, resp.Status)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return io.ReadAll(resp.Body)
+}
+
+func (s *Scope) podGet(ctx context.Context, path string, out any) error {
+	body, err := s.podGetRaw(ctx, path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, out)
 }
 
 // Containers lists all containers in this scope's podman store.
@@ -217,9 +226,20 @@ func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 }
 
 // Stats returns a single (non-streaming) resource sample per container.
+// Podman ≥5 wraps the report as {"Error":...,"Stats":[...]}; older versions
+// returned a bare array — accept both.
 func (s *Scope) Stats(ctx context.Context) ([]api.Stat, error) {
+	body, err := s.podGetRaw(ctx, "/containers/stats?stream=false")
+	if err != nil {
+		return nil, err
+	}
 	var raw []map[string]any
-	if err := s.podGet(ctx, "/containers/stats?stream=false", &raw); err != nil {
+	var wrap struct {
+		Stats []map[string]any `json:"Stats"`
+	}
+	if json.Unmarshal(body, &wrap) == nil && wrap.Stats != nil {
+		raw = wrap.Stats
+	} else if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := []api.Stat{}
