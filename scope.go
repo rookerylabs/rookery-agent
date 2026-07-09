@@ -216,13 +216,132 @@ func (s *Scope) podGet(ctx context.Context, path string, out any) error {
 	return json.Unmarshal(body, out)
 }
 
-// Containers lists all containers in this scope's podman store.
+// Containers lists all containers in this scope's podman store, filling
+// Health for running ones. The inspect calls happen here, on the same host as
+// podman, so the control plane gets health in the single /v1/containers
+// response rather than N round trips.
 func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 	var out []api.Container
 	if err := s.podGet(ctx, "/containers/json?all=true", &out); err != nil {
 		return nil, err
 	}
+	for i := range out {
+		if out[i].State != "running" {
+			continue // healthchecks only report on running containers
+		}
+		if raw, err := s.podGetRaw(ctx, "/containers/"+out[i].ID+"/json"); err == nil {
+			out[i].Health = inspectHealth(raw)
+		}
+	}
 	return out, nil
+}
+
+// inspectHealth pulls State.Health.Status out of a container inspect, or "" if
+// the container has no healthcheck. Accepts both the bare-object and
+// single-element-array inspect shapes podman has used.
+func inspectHealth(raw []byte) string {
+	var obj map[string]any
+	if bytesTrimSpaceHasPrefix(raw, '[') {
+		var list []map[string]any
+		if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
+			return ""
+		}
+		obj = list[0]
+	} else if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	state, _ := obj["State"].(map[string]any)
+	health, _ := state["Health"].(map[string]any)
+	status, _ := health["Status"].(string)
+	return status
+}
+
+func bytesTrimSpaceHasPrefix(b []byte, c byte) bool {
+	for _, x := range b {
+		switch x {
+		case ' ', '\t', '\n', '\r':
+			continue
+		}
+		return x == c
+	}
+	return false
+}
+
+// ReadFile returns the raw contents of a Quadlet file in this scope's dir.
+func (s *Scope) ReadFile(name string) ([]byte, error) {
+	if err := validUnitName(name); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(s.QuadletDir, name))
+}
+
+// WriteFile writes a Quadlet file atomically (temp + rename) so the generator
+// never sees a half-written unit. The caller runs DaemonReload afterward.
+func (s *Scope) WriteFile(name string, data []byte) error {
+	if err := validUnitName(name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.QuadletDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.QuadletDir, ".rookery-agent-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filepath.Join(s.QuadletDir, name))
+}
+
+// RemoveFile deletes a Quadlet file from this scope's dir.
+func (s *Scope) RemoveFile(name string) error {
+	if err := validUnitName(name); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(s.QuadletDir, name))
+}
+
+// Logs returns the journal for a unit. lines caps the tail; since is an
+// optional journalctl time expression.
+func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) (string, error) {
+	_, service, ok := unitOf(name)
+	if !ok {
+		return "", fmt.Errorf("not a quadlet unit: %q", name)
+	}
+	if lines <= 0 {
+		lines = 200
+	}
+	args := []string{"-u", service, "--no-pager", "-n", strconv.Itoa(lines)}
+	if since != "" {
+		args = append(args, "--since", since)
+	}
+	if !s.System {
+		args = append([]string{"--user"}, args...)
+	}
+	return run(ctx, "journalctl", args...)
+}
+
+// validUnitName rejects anything that isn't a bare Quadlet file name, so a
+// path can't escape the scope's directory.
+func validUnitName(name string) error {
+	if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid unit name %q", name)
+	}
+	if _, _, ok := unitOf(name); !ok {
+		return fmt.Errorf("not a quadlet file: %q", name)
+	}
+	return nil
 }
 
 // Stats returns a single (non-streaming) resource sample per container.

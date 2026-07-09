@@ -17,12 +17,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,9 +136,66 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathContainers, s.auth(s.handleContainers))
 	mux.HandleFunc("GET "+api.PathStats, s.auth(s.handleStats))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
+	// Per-unit sub-resources. Registered before the {action} catch-all so
+	// "file"/"logs" aren't swallowed as actions.
+	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
+	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
+	mux.HandleFunc("DELETE "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleDeleteFile))
+	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/logs", s.auth(s.handleLogs))
 	// POST /v1/units/{name}/{action}
 	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/{action}", s.auth(s.handleAction))
 	return mux
+}
+
+func (s *server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	data, err := s.scope.ReadFile(r.PathValue("name"))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write(data)
+}
+
+func (s *server) handlePutFile(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.scope.WriteFile(name, data); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := s.scope.DaemonReload(r.Context()); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	if err := s.scope.RemoveFile(r.PathValue("name")); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := s.scope.DaemonReload(r.Context()); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	out, err := s.scope.Logs(r.Context(), r.PathValue("name"), lines, r.URL.Query().Get("since"))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte(out))
 }
 
 // auth wraps a handler with constant-time bearer-token checking.
