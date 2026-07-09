@@ -1,0 +1,29 @@
+# rookery-agent as a systemd --user service. Install per managed user:
+#   install -Dm755 rookery-agent ~/.local/bin/rookery-agent
+#   install -Dm644 rookery-agent.service ~/.config/systemd/user/rookery-agent.service
+#   install -Dm600 /dev/stdin ~/.config/rookery-agent/token   # paste the shared token
+#   loginctl enable-linger "$USER"          # survive logout / start at boot
+#   systemctl --user daemon-reload && systemctl --user enable --now rookery-agent
+#
+# Running as a bare user service (not a container) is deliberate: the agent
+# needs native `systemctl --user` and the user's podman socket. A container
+# would have to mount the session bus back in — the coupling this design exists
+# to avoid.
+
+[Unit]
+Description=Rookery agent — exposes this user's rootless scope to a Rookery control plane
+After=podman.socket
+Wants=podman.socket
+
+[Service]
+Type=simple
+# Loopback-only by default. For a control plane on another host, set
+# ROOKERY_AGENT_LISTEN to 0.0.0.0:7666 and protect it (LAN firewall / TLS front).
+Environment=ROOKERY_AGENT_LISTEN=127.0.0.1:7666
+Environment=ROOKERY_AGENT_TOKEN_FILE=%h/.config/rookery-agent/token
+ExecStart=%h/.local/bin/rookery-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
