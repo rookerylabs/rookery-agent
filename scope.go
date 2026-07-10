@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	api "github.com/rookerylabs/rookery-agent-api"
@@ -20,20 +23,22 @@ import (
 
 // Scope is one systemd manager + podman store on this host: the system
 // manager, or a single user's rootless session. A rootful agent holds one per
-// scope on the host; it reaches user scopes via `systemctl --user --machine
-// user@.host` and the user's podman socket — all native, since the agent runs
-// as root on the same host.
+// scope on the host; it reaches user scopes by setuid to the user and running
+// `systemctl --user` with their runtime dir + podman socket — no machined, so
+// it works on every distro.
 type Scope struct {
 	ID         string // "system" or the username
 	User       string // "" for the system scope
 	System     bool
 	UID        int
+	GID        int
+	Home       string
 	QuadletDir string
 	sock       string
 	pod        *http.Client
 }
 
-func newScope(id, user string, system bool, uid int, quadletDir, sock string) *Scope {
+func newScope(id, user string, system bool, uid, gid int, home, quadletDir, sock string) *Scope {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -41,7 +46,8 @@ func newScope(id, user string, system bool, uid int, quadletDir, sock string) *S
 		},
 	}
 	return &Scope{
-		ID: id, User: user, System: system, UID: uid, QuadletDir: quadletDir, sock: sock,
+		ID: id, User: user, System: system, UID: uid, GID: gid, Home: home,
+		QuadletDir: quadletDir, sock: sock,
 		pod: &http.Client{Timeout: 10 * time.Second, Transport: transport},
 	}
 }
@@ -70,18 +76,20 @@ func discoverScopes(systemQuadlet, systemSock string) *Host {
 		u, _ := user.Current()
 		home, _ := os.UserHomeDir()
 		uid, _ := strconv.Atoi(u.Uid)
-		h.add(newScope(u.Username, u.Username, false, uid,
+		gid, _ := strconv.Atoi(u.Gid)
+		h.add(newScope(u.Username, u.Username, false, uid, gid, home,
 			filepath.Join(home, ".config", "containers", "systemd"),
 			userSock(uid)))
 		return h
 	}
-	h.add(newScope(api.SystemScopeID, "", true, 0, systemQuadlet, systemSock))
+	h.add(newScope(api.SystemScopeID, "", true, 0, 0, "/root", systemQuadlet, systemSock))
 	for _, u := range quadletUsers() {
 		uid, err := strconv.Atoi(u.Uid)
 		if err != nil {
 			continue
 		}
-		h.add(newScope(u.Username, u.Username, false, uid,
+		gid, _ := strconv.Atoi(u.Gid)
+		h.add(newScope(u.Username, u.Username, false, uid, gid, u.HomeDir,
 			filepath.Join(u.HomeDir, ".config", "containers", "systemd"),
 			userSock(uid)))
 	}
@@ -114,7 +122,7 @@ func quadletUsers() []*user.User {
 		if _, err := os.Stat(filepath.Join(home, ".config", "containers", "systemd")); err != nil {
 			continue
 		}
-		out = append(out, &user.User{Uid: f[2], Username: f[0], HomeDir: home})
+		out = append(out, &user.User{Uid: f[2], Gid: f[3], Username: f[0], HomeDir: home})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
 	return out
@@ -193,14 +201,41 @@ func (s *Scope) Units(ctx context.Context) ([]api.Unit, error) {
 // ---- systemd ---------------------------------------------------------------
 
 // systemctl targets the scope's manager: the system manager for the system
-// scope, or another user's session via `--user --machine user@.host` (root
-// only, but native — machined handles it).
+// scope, or a user's `systemctl --user` run AS that user with their runtime
+// dir. Running as the user (rather than `--machine`) needs no systemd-machined
+// — which Ubuntu lacks — so it works on every distro.
 func (s *Scope) systemctl(ctx context.Context, args ...string) (string, error) {
-	full := args
-	if !s.System {
-		full = append([]string{"--user", "--machine", s.User + "@.host"}, args...)
+	if s.System {
+		return run(ctx, "systemctl", args...)
 	}
-	return run(ctx, "systemctl", full...)
+	return s.runAsUser(ctx, "systemctl", append([]string{"--user"}, args...)...)
+}
+
+// runAsUser runs a command as the scope's user with their session environment,
+// so `systemctl --user` / `journalctl --user` connect to that user's manager
+// socket directly. The agent is root, so it can drop to the user's uid/gid.
+func (s *Scope) runAsUser(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID)},
+	}
+	xdg := fmt.Sprintf("/run/user/%d", s.UID)
+	cmd.Env = []string{
+		"XDG_RUNTIME_DIR=" + xdg,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
+		"HOME=" + s.Home,
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return stdout.String(), fmt.Errorf("%s %s (uid %d): %s", name, strings.Join(args, " "), s.UID, msg)
+	}
+	return stdout.String(), nil
 }
 
 func (s *Scope) status(ctx context.Context, services []string) (map[string]api.Status, error) {
@@ -318,16 +353,14 @@ func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) 
 	if lines <= 0 {
 		lines = 200
 	}
-	args := []string{"--no-pager", "-n", strconv.Itoa(lines)}
+	tail := []string{"--no-pager", "-n", strconv.Itoa(lines)}
 	if since != "" {
-		args = append(args, "--since", since)
+		tail = append(tail, "--since", since)
 	}
 	if s.System {
-		args = append(args, "-u", service)
-	} else {
-		args = append(args, "_SYSTEMD_USER_UNIT="+service, "_UID="+strconv.Itoa(s.UID))
+		return run(ctx, "journalctl", append([]string{"-u", service}, tail...)...)
 	}
-	return run(ctx, "journalctl", args...)
+	return s.runAsUser(ctx, "journalctl", append([]string{"--user", "-u", service}, tail...)...)
 }
 
 func validUnitName(name string) error {
