@@ -1,29 +1,30 @@
-# rookery-agent as a systemd --user service. Install per managed user:
-#   install -Dm755 rookery-agent ~/.local/bin/rookery-agent
-#   install -Dm644 rookery-agent.service ~/.config/systemd/user/rookery-agent.service
-#   install -Dm600 /dev/stdin ~/.config/rookery-agent/token   # paste the shared token
-#   loginctl enable-linger "$USER"          # survive logout / start at boot
-#   systemctl --user daemon-reload && systemctl --user enable --now rookery-agent
+# rookery-agent as a ROOT system service — one per host. It serves the system
+# scope and every user's rootless scope, so it must run as root:
+#   install -Dm755 rookery-agent /usr/local/bin/rookery-agent
+#   install -Dm644 rookery-agent.service /etc/systemd/system/rookery-agent.service
+#   install -Dm600 /dev/stdin /etc/rookery-agent/token   # paste the shared token
+#   loginctl enable-linger <each managed user>   # so their --user manager exists
+#   systemctl daemon-reload && systemctl enable --now rookery-agent
 #
-# Running as a bare user service (not a container) is deliberate: the agent
-# needs native `systemctl --user` and the user's podman socket. A container
-# would have to mount the session bus back in — the coupling this design exists
-# to avoid.
+# Running as root on the host is deliberate: reaching a user's session
+# (systemctl --user --machine user@.host) and podman socket is all native
+# there — no ssh, no cross-host D-Bus. Run as a non-root user instead and the
+# agent serves only that user's own scope.
 
 [Unit]
-Description=Rookery agent — exposes this user's rootless scope to a Rookery control plane
-After=podman.socket
-Wants=podman.socket
+Description=Rookery agent — serves every scope on this host to a Rookery control plane
+After=network-online.target podman.socket
+Wants=network-online.target
 
 [Service]
 Type=simple
-# Loopback-only by default. For a control plane on another host, set
-# ROOKERY_AGENT_LISTEN to 0.0.0.0:7666 and protect it (LAN firewall / TLS front).
-Environment=ROOKERY_AGENT_LISTEN=127.0.0.1:7666
-Environment=ROOKERY_AGENT_TOKEN_FILE=%h/.config/rookery-agent/token
-ExecStart=%h/.local/bin/rookery-agent
+# Bind the tailnet/LAN so the control plane on another host can reach it;
+# protect with the token (and a firewall / tailnet ACL).
+Environment=ROOKERY_AGENT_LISTEN=0.0.0.0:7666
+Environment=ROOKERY_AGENT_TOKEN_FILE=/etc/rookery-agent/token
+ExecStart=/usr/local/bin/rookery-agent
 Restart=always
 RestartSec=2
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

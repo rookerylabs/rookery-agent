@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -17,21 +18,22 @@ import (
 	api "github.com/rookerylabs/rookery-agent-api"
 )
 
-// Scope is the single systemd session + podman socket this agent speaks for.
-// System == true drives the system manager (rootful); otherwise the caller's
-// own --user session. There is exactly one Scope per agent process — that is
-// the whole point: no cross-user reach, no --machine hops.
+// Scope is one systemd manager + podman store on this host: the system
+// manager, or a single user's rootless session. A rootful agent holds one per
+// scope on the host; it reaches user scopes via `systemctl --user --machine
+// user@.host` and the user's podman socket — all native, since the agent runs
+// as root on the same host.
 type Scope struct {
+	ID         string // "system" or the username
+	User       string // "" for the system scope
 	System     bool
-	User       string // informational label; the agent runs AS this user
-	Host       string
-	QuadletDir string // e.g. ~/.config/containers/systemd
-	sock       string // podman socket path
+	UID        int
+	QuadletDir string
+	sock       string
 	pod        *http.Client
 }
 
-// NewScope wires a scope to its podman socket.
-func NewScope(system bool, user, host, quadletDir, sock string) *Scope {
+func newScope(id, user string, system bool, uid int, quadletDir, sock string) *Scope {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -39,19 +41,88 @@ func NewScope(system bool, user, host, quadletDir, sock string) *Scope {
 		},
 	}
 	return &Scope{
-		System: system, User: user, Host: host, QuadletDir: quadletDir, sock: sock,
+		ID: id, User: user, System: system, UID: uid, QuadletDir: quadletDir, sock: sock,
 		pod: &http.Client{Timeout: 10 * time.Second, Transport: transport},
 	}
 }
 
+// Host is every scope the agent serves, keyed by Scope.ID.
+type Host struct {
+	scopes map[string]*Scope
+	order  []string
+}
+
+func (h *Host) add(s *Scope) {
+	h.scopes[s.ID] = s
+	h.order = append(h.order, s.ID)
+}
+
+// Get returns the scope for an ID, or nil.
+func (h *Host) Get(id string) *Scope { return h.scopes[id] }
+
+// discoverScopes enumerates the host's scopes. As root: the system scope plus
+// every human user (uid ≥ 1000) with a Quadlet tree — that user's rootless
+// session. As non-root: only this process's own scope, so a user can still run
+// an agent for just themselves.
+func discoverScopes(systemQuadlet, systemSock string) *Host {
+	h := &Host{scopes: map[string]*Scope{}}
+	if os.Geteuid() != 0 {
+		u, _ := user.Current()
+		home, _ := os.UserHomeDir()
+		uid, _ := strconv.Atoi(u.Uid)
+		h.add(newScope(u.Username, u.Username, false, uid,
+			filepath.Join(home, ".config", "containers", "systemd"),
+			userSock(uid)))
+		return h
+	}
+	h.add(newScope(api.SystemScopeID, "", true, 0, systemQuadlet, systemSock))
+	for _, u := range quadletUsers() {
+		uid, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			continue
+		}
+		h.add(newScope(u.Username, u.Username, false, uid,
+			filepath.Join(u.HomeDir, ".config", "containers", "systemd"),
+			userSock(uid)))
+	}
+	return h
+}
+
+func userSock(uid int) string {
+	return fmt.Sprintf("/run/user/%d/podman/podman.sock", uid)
+}
+
+// quadletUsers scans /etc/passwd for human accounts (uid 1000–60000) whose
+// home has a ~/.config/containers/systemd tree — i.e. someone running rootless
+// Quadlets. Mirrors the control plane's own user discovery.
+func quadletUsers() []*user.User {
+	data, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		return nil
+	}
+	var out []*user.User
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Split(line, ":")
+		if len(f) < 6 {
+			continue
+		}
+		uid, err := strconv.Atoi(f[2])
+		if err != nil || uid < 1000 || uid > 60000 {
+			continue
+		}
+		home := f[5]
+		if _, err := os.Stat(filepath.Join(home, ".config", "containers", "systemd")); err != nil {
+			continue
+		}
+		out = append(out, &user.User{Uid: f[2], Username: f[0], HomeDir: home})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
+	return out
+}
+
 // ---- Quadlet discovery -----------------------------------------------------
 
-// kindService maps a Quadlet file extension to its kind and the systemd
-// service naming rule. Mirrors podman's quadlet generator conventions.
-var kindService = map[string]struct {
-	kind   string
-	suffix string // replaces the extension to form the .service name
-}{
+var kindService = map[string]struct{ kind, suffix string }{
 	".container": {"container", ".service"},
 	".pod":       {"pod", "-pod.service"},
 	".network":   {"network", "-network.service"},
@@ -61,8 +132,6 @@ var kindService = map[string]struct {
 	".kube":      {"kube", ".service"},
 }
 
-// unitOf turns a quadlet file name into (kind, serviceName), or ok=false if
-// the extension is not a Quadlet type.
 func unitOf(name string) (kind, service string, ok bool) {
 	ext := filepath.Ext(name)
 	m, found := kindService[ext]
@@ -72,7 +141,6 @@ func unitOf(name string) (kind, service string, ok bool) {
 	return m.kind, strings.TrimSuffix(name, ext) + m.suffix, true
 }
 
-// discover lists Quadlet unit files in the scope's dir (no status yet).
 func (s *Scope) discover() ([]api.Unit, error) {
 	entries, err := os.ReadDir(s.QuadletDir)
 	if os.IsNotExist(err) {
@@ -99,7 +167,7 @@ func (s *Scope) discover() ([]api.Unit, error) {
 	return units, nil
 }
 
-// Units returns every Quadlet unit with its live systemd status attached.
+// Units returns every Quadlet unit in the scope with its live systemd status.
 func (s *Scope) Units(ctx context.Context) ([]api.Unit, error) {
 	units, err := s.discover()
 	if err != nil {
@@ -124,17 +192,17 @@ func (s *Scope) Units(ctx context.Context) ([]api.Unit, error) {
 
 // ---- systemd ---------------------------------------------------------------
 
-// systemctl prefixes --user for a user scope, nothing for the system scope.
+// systemctl targets the scope's manager: the system manager for the system
+// scope, or another user's session via `--user --machine user@.host` (root
+// only, but native — machined handles it).
 func (s *Scope) systemctl(ctx context.Context, args ...string) (string, error) {
 	full := args
 	if !s.System {
-		full = append([]string{"--user"}, args...)
+		full = append([]string{"--user", "--machine", s.User + "@.host"}, args...)
 	}
 	return run(ctx, "systemctl", full...)
 }
 
-// status fetches state for many units in one `systemctl show`. systemctl
-// preserves argument order and separates units with a blank line.
 func (s *Scope) status(ctx context.Context, services []string) (map[string]api.Status, error) {
 	args := append([]string{
 		"show",
@@ -147,9 +215,8 @@ func (s *Scope) status(ctx context.Context, services []string) (map[string]api.S
 	return parseShow(out), nil
 }
 
-// parseShow turns `systemctl show` output into a status per unit id. systemctl
-// separates units with a blank line and emits key=value lines; unknown or
-// empty fields simply stay zero. Pure so it is unit-testable without systemd.
+// parseShow turns `systemctl show` output into a status per unit id. Pure so
+// it is unit-testable without systemd.
 func parseShow(out string) map[string]api.Status {
 	result := map[string]api.Status{}
 	for _, block := range strings.Split(strings.TrimSpace(out), "\n\n") {
@@ -175,7 +242,6 @@ func parseShow(out string) map[string]api.Status {
 	return result
 }
 
-// Action runs a lifecycle verb against one service in this scope.
 func (s *Scope) Action(ctx context.Context, service, action string) error {
 	if !api.ValidAction(action) {
 		return fmt.Errorf("unknown action %q", action)
@@ -184,13 +250,97 @@ func (s *Scope) Action(ctx context.Context, service, action string) error {
 	return err
 }
 
-// DaemonReload re-runs the Quadlet generator for this scope.
 func (s *Scope) DaemonReload(ctx context.Context) error {
 	_, err := s.systemctl(ctx, "daemon-reload")
 	return err
 }
 
-// ---- podman (own socket) ---------------------------------------------------
+// ---- files -----------------------------------------------------------------
+
+func (s *Scope) ReadFile(name string) ([]byte, error) {
+	if err := validUnitName(name); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(s.QuadletDir, name))
+}
+
+// WriteFile writes a Quadlet file atomically. For a user scope the agent runs
+// as root, so it chowns the file to that user — the user's generator and
+// podman must own their units.
+func (s *Scope) WriteFile(name string, data []byte) error {
+	if err := validUnitName(name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.QuadletDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.QuadletDir, ".rookery-agent-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	dst := filepath.Join(s.QuadletDir, name)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	if !s.System && s.UID > 0 {
+		_ = os.Chown(dst, s.UID, s.UID)
+	}
+	return nil
+}
+
+func (s *Scope) RemoveFile(name string) error {
+	if err := validUnitName(name); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(s.QuadletDir, name))
+}
+
+// Logs returns the journal for a unit. For a user scope it filters the journal
+// by the user's unit and uid, which the root agent can read.
+func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) (string, error) {
+	_, service, ok := unitOf(name)
+	if !ok {
+		return "", fmt.Errorf("not a quadlet unit: %q", name)
+	}
+	if lines <= 0 {
+		lines = 200
+	}
+	args := []string{"--no-pager", "-n", strconv.Itoa(lines)}
+	if since != "" {
+		args = append(args, "--since", since)
+	}
+	if s.System {
+		args = append(args, "-u", service)
+	} else {
+		args = append(args, "_SYSTEMD_USER_UNIT="+service, "_UID="+strconv.Itoa(s.UID))
+	}
+	return run(ctx, "journalctl", args...)
+}
+
+func validUnitName(name string) error {
+	if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid unit name %q", name)
+	}
+	if _, _, ok := unitOf(name); !ok {
+		return fmt.Errorf("not a quadlet file: %q", name)
+	}
+	return nil
+}
+
+// ---- podman (scope's own socket) -------------------------------------------
 
 func (s *Scope) podGetRaw(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://d/v5.0.0/libpod"+path, nil)
@@ -216,10 +366,8 @@ func (s *Scope) podGet(ctx context.Context, path string, out any) error {
 	return json.Unmarshal(body, out)
 }
 
-// Containers lists all containers in this scope's podman store, filling
-// Health for running ones. The inspect calls happen here, on the same host as
-// podman, so the control plane gets health in the single /v1/containers
-// response rather than N round trips.
+// Containers lists all containers in this scope's podman store, filling Health
+// for running ones (inspected locally, no extra control-plane round trip).
 func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 	var out []api.Container
 	if err := s.podGet(ctx, "/containers/json?all=true", &out); err != nil {
@@ -227,7 +375,7 @@ func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 	}
 	for i := range out {
 		if out[i].State != "running" {
-			continue // healthchecks only report on running containers
+			continue
 		}
 		if raw, err := s.podGetRaw(ctx, "/containers/"+out[i].ID+"/json"); err == nil {
 			out[i].Health = inspectHealth(raw)
@@ -236,12 +384,9 @@ func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 	return out, nil
 }
 
-// inspectHealth pulls State.Health.Status out of a container inspect, or "" if
-// the container has no healthcheck. Accepts both the bare-object and
-// single-element-array inspect shapes podman has used.
 func inspectHealth(raw []byte) string {
 	var obj map[string]any
-	if bytesTrimSpaceHasPrefix(raw, '[') {
+	if bytesHasFirstNonSpace(raw, '[') {
 		var list []map[string]any
 		if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
 			return ""
@@ -256,7 +401,7 @@ func inspectHealth(raw []byte) string {
 	return status
 }
 
-func bytesTrimSpaceHasPrefix(b []byte, c byte) bool {
+func bytesHasFirstNonSpace(b []byte, c byte) bool {
 	for _, x := range b {
 		switch x {
 		case ' ', '\t', '\n', '\r':
@@ -267,86 +412,8 @@ func bytesTrimSpaceHasPrefix(b []byte, c byte) bool {
 	return false
 }
 
-// ReadFile returns the raw contents of a Quadlet file in this scope's dir.
-func (s *Scope) ReadFile(name string) ([]byte, error) {
-	if err := validUnitName(name); err != nil {
-		return nil, err
-	}
-	return os.ReadFile(filepath.Join(s.QuadletDir, name))
-}
-
-// WriteFile writes a Quadlet file atomically (temp + rename) so the generator
-// never sees a half-written unit. The caller runs DaemonReload afterward.
-func (s *Scope) WriteFile(name string, data []byte) error {
-	if err := validUnitName(name); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(s.QuadletDir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.QuadletDir, ".rookery-agent-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, filepath.Join(s.QuadletDir, name))
-}
-
-// RemoveFile deletes a Quadlet file from this scope's dir.
-func (s *Scope) RemoveFile(name string) error {
-	if err := validUnitName(name); err != nil {
-		return err
-	}
-	return os.Remove(filepath.Join(s.QuadletDir, name))
-}
-
-// Logs returns the journal for a unit. lines caps the tail; since is an
-// optional journalctl time expression.
-func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) (string, error) {
-	_, service, ok := unitOf(name)
-	if !ok {
-		return "", fmt.Errorf("not a quadlet unit: %q", name)
-	}
-	if lines <= 0 {
-		lines = 200
-	}
-	args := []string{"-u", service, "--no-pager", "-n", strconv.Itoa(lines)}
-	if since != "" {
-		args = append(args, "--since", since)
-	}
-	if !s.System {
-		args = append([]string{"--user"}, args...)
-	}
-	return run(ctx, "journalctl", args...)
-}
-
-// validUnitName rejects anything that isn't a bare Quadlet file name, so a
-// path can't escape the scope's directory.
-func validUnitName(name string) error {
-	if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
-		return fmt.Errorf("invalid unit name %q", name)
-	}
-	if _, _, ok := unitOf(name); !ok {
-		return fmt.Errorf("not a quadlet file: %q", name)
-	}
-	return nil
-}
-
-// Stats returns a single (non-streaming) resource sample per container.
-// Podman ≥5 wraps the report as {"Error":...,"Stats":[...]}; older versions
-// returned a bare array — accept both.
+// Stats returns a resource sample per container. Podman ≥5 wraps the report as
+// {"Error":...,"Stats":[...]}; older versions returned a bare array.
 func (s *Scope) Stats(ctx context.Context) ([]api.Stat, error) {
 	body, err := s.podGetRaw(ctx, "/containers/stats?stream=false")
 	if err != nil {
@@ -373,8 +440,10 @@ func (s *Scope) Stats(ctx context.Context) ([]api.Stat, error) {
 	return out, nil
 }
 
-// Info reports podman version + container counts alongside the scope label.
-func (s *Scope) Info(ctx context.Context) (api.Info, error) {
+// Summary fills a Scope wire record with podman version + container counts,
+// leaving Error set (not fatal) if podman is unreachable.
+func (s *Scope) Summary(ctx context.Context) api.Scope {
+	sc := api.Scope{ID: s.ID, Label: s.ID, User: s.User, System: s.System}
 	var raw struct {
 		Version struct {
 			Version string `json:"Version"`
@@ -386,25 +455,16 @@ func (s *Scope) Info(ctx context.Context) (api.Info, error) {
 			} `json:"containerStore"`
 		} `json:"store"`
 	}
-	info := api.Info{
-		User: s.User, System: s.System, Host: s.Host,
-		AgentVersion: agentVersion, WireVersion: api.Version,
-	}
-	if s.System {
-		info.Scope = "system"
-	} else {
-		info.Scope = "user:" + s.User
-	}
 	if err := s.podGet(ctx, "/info", &raw); err != nil {
-		return info, err
+		sc.Error = err.Error()
+		return sc
 	}
-	info.PodmanVersion = raw.Version.Version
-	info.ContainersRunning = raw.Store.ContainerStore.Running
-	info.ContainersTotal = raw.Store.ContainerStore.Number
-	return info, nil
+	sc.PodmanVersion = raw.Version.Version
+	sc.ContainersRunning = raw.Store.ContainerStore.Running
+	sc.ContainersTotal = raw.Store.ContainerStore.Number
+	return sc
 }
 
-// str returns the first present string value among keys.
 func str(row map[string]any, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := row[k].(string); ok {
@@ -414,8 +474,6 @@ func str(row map[string]any, keys ...string) string {
 	return ""
 }
 
-// num returns the first parseable numeric value among keys. Podman reports
-// some numbers as floats and some as strings like "1.2%" or "10MiB / 2GiB".
 func num(row map[string]any, keys ...string) float64 {
 	for _, k := range keys {
 		switch x := row[k].(type) {

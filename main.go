@@ -1,13 +1,13 @@
-// Command rookery-agent exposes ONE podman/systemd scope (its own rootless
-// session, or the system manager) over a small authed HTTP API for a Rookery
-// control plane to aggregate. It is deliberately single-scope: it never
-// reaches into another user's session, so it needs no machined, no D-Bus
-// hops, no cross-user mounts.
+// Command rookery-agent is a per-host agent for Rookery. Run as root, it
+// serves EVERY scope on its host — the system (rootful) manager and each
+// user's rootless session — over a small authed HTTP API. It reaches user
+// scopes with `systemctl --user --machine user@.host` and their podman
+// sockets; because it runs as root on the same host, that is all native — no
+// ssh, no cross-host D-Bus. One agent = one node, covering all of a host's
+// rootful and rootless containers.
 //
-// It runs best as a bare `systemd --user` service in the target session (see
-// packaging/rookery-agent.service): there it has native access to `systemctl
-// --user`, the user's podman socket, and the Quadlet dir with zero mount
-// gymnastics. That is the reproducible unit of deployment — one per scope.
+// Run it as a root systemd service (see packaging/rookery-agent.service). Run
+// as a non-root user, it falls back to serving only that user's own scope.
 package main
 
 import (
@@ -22,8 +22,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,22 +29,19 @@ import (
 	api "github.com/rookerylabs/rookery-agent-api"
 )
 
-// agentVersion is stamped into Info; overridden at build time with -ldflags.
-var agentVersion = "0.1.0-dev"
+var agentVersion = "0.3.0-dev"
 
 func main() {
 	listen := flag.String("listen", env("ROOKERY_AGENT_LISTEN", "127.0.0.1:7666"),
-		"address to listen on (loopback local-only, or host:port for multi-host)")
+		"address to listen on (loopback local-only, or host:port for a control plane on another host)")
 	token := flag.String("token", env("ROOKERY_AGENT_TOKEN", ""),
 		"bearer token the control plane must present; required unless --token-file is set")
 	tokenFile := flag.String("token-file", env("ROOKERY_AGENT_TOKEN_FILE", ""),
 		"file containing the bearer token")
-	system := flag.Bool("system", envBool("ROOKERY_AGENT_SYSTEM", false),
-		"serve the system (rootful) manager instead of this user's --user session")
-	quadletDir := flag.String("quadlet-dir", env("ROOKERY_AGENT_QUADLET_DIR", ""),
-		"Quadlet unit directory (default: ~/.config/containers/systemd, or /etc/containers/systemd with --system)")
-	sock := flag.String("podman-socket", env("ROOKERY_AGENT_PODMAN_SOCKET", ""),
-		"podman API socket (default: $XDG_RUNTIME_DIR/podman/podman.sock, or /run/podman/podman.sock with --system)")
+	sysQuadlet := flag.String("system-quadlet-dir", env("ROOKERY_AGENT_SYSTEM_QUADLET_DIR", "/etc/containers/systemd"),
+		"system scope's Quadlet directory")
+	sysSock := flag.String("system-podman-socket", env("ROOKERY_AGENT_SYSTEM_PODMAN_SOCKET", "/run/podman/podman.sock"),
+		"system scope's podman API socket")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -67,17 +62,17 @@ func main() {
 		log.Fatal("no token set: pass --token or --token-file (the control plane must authenticate)")
 	}
 
-	host, _ := os.Hostname()
-	uname := ""
-	if u, err := user.Current(); err == nil {
-		uname = u.Username
+	host := discoverScopes(*sysQuadlet, *sysSock)
+	hostname, _ := os.Hostname()
+	labels := make([]string, len(host.order))
+	copy(labels, host.order)
+	if os.Geteuid() != 0 {
+		log.Print("WARNING: not running as root — serving only this user's scope; run as root to cover all scopes")
 	}
-	scope := NewScope(*system, uname, host,
-		defaultQuadletDir(*quadletDir, *system),
-		defaultSocket(*sock, *system))
+	log.Printf("rookery-agent %s on %s serving scopes [%s] at %s",
+		agentVersion, hostname, strings.Join(labels, " "), *listen)
 
-	srv := &server{scope: scope, token: tok}
-	log.Printf("rookery-agent %s serving %s on %s", agentVersion, scopeLabel(*system, uname), *listen)
+	srv := &server{host: host, hostname: hostname, token: tok}
 	log.Fatal((&http.Server{
 		Addr:              *listen,
 		Handler:           srv.routes(),
@@ -85,120 +80,33 @@ func main() {
 	}).ListenAndServe())
 }
 
-func scopeLabel(system bool, user string) string {
-	if system {
-		return "scope=system"
-	}
-	return "scope=user:" + user
-}
-
-func defaultQuadletDir(flagVal string, system bool) string {
-	if flagVal != "" {
-		return flagVal
-	}
-	if system {
-		return "/etc/containers/systemd"
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "containers", "systemd")
-}
-
-func defaultSocket(flagVal string, system bool) string {
-	if flagVal != "" {
-		return flagVal
-	}
-	if system {
-		return "/run/podman/podman.sock"
-	}
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "podman", "podman.sock")
-	}
-	return fmt.Sprintf("/run/user/%d/podman/podman.sock", os.Getuid())
-}
-
 // ---- HTTP ------------------------------------------------------------------
 
 type server struct {
-	scope *Scope
-	token string
+	host     *Host
+	hostname string
+	token    string
 }
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
-	// Health is unauthenticated — it proves the process is up without leaking
-	// anything a token would protect.
 	mux.HandleFunc("GET "+api.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.HandleFunc("GET "+api.PathInfo, s.auth(s.handleInfo))
+	mux.HandleFunc("GET "+api.PathScopes, s.auth(s.handleScopes))
 	mux.HandleFunc("GET "+api.PathUnits, s.auth(s.handleUnits))
 	mux.HandleFunc("GET "+api.PathContainers, s.auth(s.handleContainers))
 	mux.HandleFunc("GET "+api.PathStats, s.auth(s.handleStats))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
-	// Per-unit sub-resources. Registered before the {action} catch-all so
-	// "file"/"logs" aren't swallowed as actions.
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
 	mux.HandleFunc("DELETE "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleDeleteFile))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/logs", s.auth(s.handleLogs))
-	// POST /v1/units/{name}/{action}
 	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/{action}", s.auth(s.handleAction))
 	return mux
 }
 
-func (s *server) handleGetFile(w http.ResponseWriter, r *http.Request) {
-	data, err := s.scope.ReadFile(r.PathValue("name"))
-	if err != nil {
-		httpErr(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write(data)
-}
-
-func (s *server) handlePutFile(w http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		httpErr(w, err)
-		return
-	}
-	name := r.PathValue("name")
-	if err := s.scope.WriteFile(name, data); err != nil {
-		httpErr(w, err)
-		return
-	}
-	if err := s.scope.DaemonReload(r.Context()); err != nil {
-		httpErr(w, err)
-		return
-	}
-	writeJSON(w, map[string]bool{"ok": true})
-}
-
-func (s *server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
-	if err := s.scope.RemoveFile(r.PathValue("name")); err != nil {
-		httpErr(w, err)
-		return
-	}
-	if err := s.scope.DaemonReload(r.Context()); err != nil {
-		httpErr(w, err)
-		return
-	}
-	writeJSON(w, map[string]bool{"ok": true})
-}
-
-func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
-	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
-	out, err := s.scope.Logs(r.Context(), r.PathValue("name"), lines, r.URL.Query().Get("since"))
-	if err != nil {
-		httpErr(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte(out))
-}
-
-// auth wraps a handler with constant-time bearer-token checking.
 func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 	want := []byte("Bearer " + s.token)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -211,19 +119,38 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
-	info, err := s.scope.Info(r.Context())
-	// Info degrades gracefully: even if the podman socket is down, return the
-	// scope identity so the control plane can still show the node (with zero
-	// counts) rather than dropping it.
-	if err != nil {
-		log.Printf("info: %v", err)
+// scope resolves ?scope=<id>, writing a 400/404 and returning nil if missing
+// or unknown.
+func (s *server) scope(w http.ResponseWriter, r *http.Request) *Scope {
+	id := r.URL.Query().Get(api.ScopeParam)
+	if id == "" {
+		httpErrCode(w, http.StatusBadRequest, "missing ?scope=")
+		return nil
+	}
+	sc := s.host.Get(id)
+	if sc == nil {
+		httpErrCode(w, http.StatusNotFound, "unknown scope "+id)
+		return nil
+	}
+	return sc
+}
+
+func (s *server) handleScopes(w http.ResponseWriter, r *http.Request) {
+	info := api.HostInfo{Host: s.hostname, AgentVersion: agentVersion, WireVersion: api.Version}
+	for _, id := range s.host.order {
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		info.Scopes = append(info.Scopes, s.host.scopes[id].Summary(ctx))
+		cancel()
 	}
 	writeJSON(w, info)
 }
 
 func (s *server) handleUnits(w http.ResponseWriter, r *http.Request) {
-	units, err := s.scope.Units(r.Context())
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	units, err := sc.Units(r.Context())
 	if err != nil {
 		httpErr(w, err)
 		return
@@ -232,7 +159,11 @@ func (s *server) handleUnits(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleContainers(w http.ResponseWriter, r *http.Request) {
-	cs, err := s.scope.Containers(r.Context())
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	cs, err := sc.Containers(r.Context())
 	if err != nil {
 		httpErr(w, err)
 		return
@@ -241,7 +172,11 @@ func (s *server) handleContainers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
-	st, err := s.scope.Stats(r.Context())
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	st, err := sc.Stats(r.Context())
 	if err != nil {
 		httpErr(w, err)
 		return
@@ -250,14 +185,88 @@ func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleDaemonReload(w http.ResponseWriter, r *http.Request) {
-	if err := s.scope.DaemonReload(r.Context()); err != nil {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	if err := sc.DaemonReload(r.Context()); err != nil {
 		httpErr(w, err)
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
+func (s *server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	data, err := sc.ReadFile(r.PathValue("name"))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write(data)
+}
+
+func (s *server) handlePutFile(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := sc.WriteFile(r.PathValue("name"), data); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := sc.DaemonReload(r.Context()); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	if err := sc.RemoveFile(r.PathValue("name")); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := sc.DaemonReload(r.Context()); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	out, err := sc.Logs(r.Context(), r.PathValue("name"), lines, r.URL.Query().Get("since"))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte(out))
+}
+
 func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
 	name := r.PathValue("name")
 	action := r.PathValue("action")
 	res := api.ActionResult{Unit: name, Action: action}
@@ -266,12 +275,11 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusBadRequest, res)
 		return
 	}
-	// Accept either a service name or a quadlet file name; map the latter.
 	service := name
 	if _, svc, ok := unitOf(name); ok {
 		service = svc
 	}
-	if err := s.scope.Action(r.Context(), service, action); err != nil {
+	if err := sc.Action(r.Context(), service, action); err != nil {
 		res.Error = err.Error()
 		writeJSONStatus(w, http.StatusBadGateway, res)
 		return
@@ -287,14 +295,12 @@ func writeJSONStatus(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func httpErr(w http.ResponseWriter, err error) {
-	writeJSONStatus(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+func httpErr(w http.ResponseWriter, err error) { httpErrCode(w, http.StatusBadGateway, err.Error()) }
+func httpErrCode(w http.ResponseWriter, code int, msg string) {
+	writeJSONStatus(w, code, map[string]string{"error": msg})
 }
 
-// ---- exec ------------------------------------------------------------------
-
-// run executes a command and returns stdout, folding stderr into the error so
-// callers get systemctl/podman's own message.
+// run executes a command and returns stdout, folding stderr into the error.
 func run(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	var stdout, stderr bytes.Buffer
@@ -312,16 +318,6 @@ func run(ctx context.Context, name string, args ...string) (string, error) {
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
-	}
-	return def
-}
-
-func envBool(key string, def bool) bool {
-	switch strings.ToLower(os.Getenv(key)) {
-	case "1", "true", "yes":
-		return true
-	case "0", "false", "no":
-		return false
 	}
 	return def
 }
