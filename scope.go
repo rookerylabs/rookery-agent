@@ -408,6 +408,19 @@ func (s *Scope) podDelete(ctx context.Context, path string) error {
 	return nil
 }
 
+// InspectRaw returns the raw podman inspect JSON for a network/volume/image.
+func (s *Scope) InspectRaw(ctx context.Context, kind, name string) ([]byte, error) {
+	switch kind {
+	case "network":
+		return s.podGetRaw(ctx, "/networks/"+name+"/json")
+	case "volume":
+		return s.podGetRaw(ctx, "/volumes/"+name+"/json")
+	case "image":
+		return s.podGetRaw(ctx, "/images/"+name+"/json")
+	}
+	return nil, fmt.Errorf("unknown resource kind %q", kind)
+}
+
 // DeleteResource removes a podman network, volume, or image from this scope's
 // store. The image name may carry slashes (a repo path), which podman's greedy
 // route accepts unescaped.

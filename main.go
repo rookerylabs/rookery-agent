@@ -100,6 +100,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathStats, s.auth(s.handleStats))
 	mux.HandleFunc("GET "+api.PathResources, s.auth(s.handleResources))
 	mux.HandleFunc("DELETE "+api.PathResources, s.auth(s.handleDeleteResource))
+	mux.HandleFunc("GET "+api.PathResources+"/inspect", s.auth(s.handleInspectResource))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
@@ -197,6 +198,20 @@ func (s *server) handleResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, res)
+}
+
+func (s *server) handleInspectResource(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	raw, err := sc.InspectRaw(r.Context(), r.URL.Query().Get("kind"), r.URL.Query().Get("name"))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(raw)
 }
 
 func (s *server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
