@@ -460,7 +460,44 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 			out = append(out, api.Resource{Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint, Managed: managed["volume:"+v.Name]})
 		}
 	}
+	var imgs []struct {
+		RepoTags []string `json:"RepoTags"`
+		Size     int64    `json:"Size"`
+	}
+	if err := s.podGet(ctx, "/images/json", &imgs); err == nil {
+		for _, im := range imgs {
+			name := imageName(im.RepoTags)
+			if name == "" {
+				continue // skip dangling/intermediate images
+			}
+			out = append(out, api.Resource{Kind: "image", Name: name, Detail: humanBytes(im.Size)})
+		}
+	}
 	return out, nil
+}
+
+// imageName picks an image's first real tag, or "" for a dangling image.
+func imageName(repoTags []string) string {
+	for _, t := range repoTags {
+		if t != "" && t != "<none>:<none>" {
+			return t
+		}
+	}
+	return ""
+}
+
+// humanBytes renders a byte count like "1.4 GB".
+func humanBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
 func inspectHealth(raw []byte) string {
