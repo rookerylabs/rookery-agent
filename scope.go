@@ -417,6 +417,52 @@ func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 	return out, nil
 }
 
+// Resources lists this scope's live podman networks and volumes, tagging each
+// managed when a .network/.volume unit in the scope owns it (matched by name,
+// incl. Quadlet's "systemd-" prefix). The unit scan is file-only (no systemd),
+// so it stays cheap. ponytail: name heuristic; misses explicit NetworkName=.
+func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
+	managed := map[string]bool{}
+	if units, err := s.discover(); err == nil {
+		for _, u := range units {
+			if u.Kind != "network" && u.Kind != "volume" {
+				continue
+			}
+			base := strings.TrimSuffix(u.Name, "."+u.Kind)
+			managed[u.Kind+":"+base] = true
+			managed[u.Kind+":systemd-"+base] = true
+		}
+	}
+	out := []api.Resource{}
+	var nets []struct {
+		Name    string `json:"name"`
+		Driver  string `json:"driver"`
+		Subnets []struct {
+			Subnet string `json:"subnet"`
+		} `json:"subnets"`
+	}
+	if err := s.podGet(ctx, "/networks/json", &nets); err == nil {
+		for _, n := range nets {
+			detail := ""
+			if len(n.Subnets) > 0 {
+				detail = n.Subnets[0].Subnet
+			}
+			out = append(out, api.Resource{Kind: "network", Name: n.Name, Driver: n.Driver, Detail: detail, Managed: managed["network:"+n.Name]})
+		}
+	}
+	var vols []struct {
+		Name       string `json:"Name"`
+		Driver     string `json:"Driver"`
+		Mountpoint string `json:"Mountpoint"`
+	}
+	if err := s.podGet(ctx, "/volumes/json", &vols); err == nil {
+		for _, v := range vols {
+			out = append(out, api.Resource{Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint, Managed: managed["volume:"+v.Name]})
+		}
+	}
+	return out, nil
+}
+
 func inspectHealth(raw []byte) string {
 	var obj map[string]any
 	if bytesHasFirstNonSpace(raw, '[') {
