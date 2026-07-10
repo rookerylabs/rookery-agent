@@ -1,0 +1,47 @@
+# rookery-agent as a Quadlet container — one per host, run rootful. It serves
+# the system scope and every user's rootless scope, so it bind-mounts the host
+# bits needed to reach them: the rootful podman socket + system quadlet dir,
+# host systemd + D-Bus (for `systemctl --user --machine user@.host`), passwd +
+# homes + per-user runtime dirs. Same mount recipe as the rookery control
+# plane, minus the web UI.
+#
+#   install -Dm600 /dev/stdin /etc/rookery-agent/token   # paste the shared token
+#   loginctl enable-linger <each managed user>
+#   install to /etc/containers/systemd/ then: systemctl daemon-reload && systemctl start rookery-agent
+#
+# Set ROOKERY_AGENT_LISTEN to the host's tailnet/LAN IP so it isn't exposed on
+# a public interface; the token still guards every request.
+
+[Unit]
+Description=Rookery agent — serves every scope on this host to a Rookery control plane
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/rookerylabs/rookery-agent:latest
+ContainerName=rookery-agent
+# Override per host with a drop-in or edit: bind the tailnet/LAN IP, not 0.0.0.0.
+Environment=ROOKERY_AGENT_LISTEN=0.0.0.0:7666
+Environment=ROOKERY_AGENT_TOKEN_FILE=/etc/rookery-agent/token
+Network=host
+Volume=/etc/rookery-agent:/etc/rookery-agent:ro
+# System scope: rootful podman + the system quadlet dir (writable, to edit).
+Volume=/run/podman/podman.sock:/run/podman/podman.sock
+Volume=/etc/containers/systemd:/etc/containers/systemd
+# Host systemd + D-Bus so systemctl (and --user --machine) reach the host's
+# managers; --pid=host is required for the systemd private socket / --machine.
+Volume=/run/systemd:/run/systemd
+Volume=/run/dbus:/run/dbus
+PodmanArgs=--pid=host --uts=host
+# User scopes: discover users, reach their homes (quadlet dirs) and per-user
+# runtime dirs (podman sockets + user managers).
+Volume=/etc/passwd:/etc/passwd:ro
+Volume=/home:/home
+Volume=/run/user:/run/user
+SecurityLabelDisable=true
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=multi-user.target default.target
