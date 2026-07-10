@@ -99,6 +99,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathContainers, s.auth(s.handleContainers))
 	mux.HandleFunc("GET "+api.PathStats, s.auth(s.handleStats))
 	mux.HandleFunc("GET "+api.PathResources, s.auth(s.handleResources))
+	mux.HandleFunc("DELETE "+api.PathResources, s.auth(s.handleDeleteResource))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
@@ -196,6 +197,19 @@ func (s *server) handleResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, res)
+}
+
+func (s *server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	kind, name := r.URL.Query().Get("kind"), r.URL.Query().Get("name")
+	if err := sc.DeleteResource(r.Context(), kind, name); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (s *server) handleDaemonReload(w http.ResponseWriter, r *http.Request) {

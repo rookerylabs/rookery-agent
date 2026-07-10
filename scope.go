@@ -391,6 +391,38 @@ func (s *Scope) podGetRaw(ctx context.Context, path string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+func (s *Scope) podDelete(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://d/v5.0.0/libpod"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.pod.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("podman DELETE %s: %s: %s", path, resp.Status, bytes.TrimSpace(body))
+	}
+	return nil
+}
+
+// DeleteResource removes a podman network, volume, or image from this scope's
+// store. The image name may carry slashes (a repo path), which podman's greedy
+// route accepts unescaped.
+func (s *Scope) DeleteResource(ctx context.Context, kind, name string) error {
+	switch kind {
+	case "network":
+		return s.podDelete(ctx, "/networks/"+name)
+	case "volume":
+		return s.podDelete(ctx, "/volumes/"+name)
+	case "image":
+		return s.podDelete(ctx, "/images/"+name)
+	}
+	return fmt.Errorf("unknown resource kind %q", kind)
+}
+
 func (s *Scope) podGet(ctx context.Context, path string, out any) error {
 	body, err := s.podGetRaw(ctx, path)
 	if err != nil {
