@@ -101,6 +101,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathResources, s.auth(s.handleResources))
 	mux.HandleFunc("DELETE "+api.PathResources, s.auth(s.handleDeleteResource))
 	mux.HandleFunc("GET "+api.PathResources+"/inspect", s.auth(s.handleInspectResource))
+	mux.HandleFunc("GET "+api.PathMetrics, s.auth(s.handleMetrics))
+	mux.HandleFunc("GET "+api.PathGPUs, s.auth(s.handleGPUs))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
@@ -198,6 +200,16 @@ func (s *server) handleResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, res)
+}
+
+// handleMetrics and handleGPUs are host-level (no ?scope=): one agent, one
+// host, so the same numbers serve every scope the agent manages.
+func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, hostMetrics())
+}
+
+func (s *server) handleGPUs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, detectGPUs(r.Context()))
 }
 
 func (s *server) handleInspectResource(w http.ResponseWriter, r *http.Request) {

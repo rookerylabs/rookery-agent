@@ -479,6 +479,7 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 		}
 	}
 	out := []api.Resource{}
+	usedNets, usedVols, usedImgs := s.resourceUsage(ctx)
 	var nets []struct {
 		Name    string `json:"name"`
 		Driver  string `json:"driver"`
@@ -492,7 +493,7 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 			if len(n.Subnets) > 0 {
 				detail = n.Subnets[0].Subnet
 			}
-			out = append(out, api.Resource{Kind: "network", Name: n.Name, Driver: n.Driver, Detail: detail, Managed: managed["network:"+n.Name]})
+			out = append(out, api.Resource{Kind: "network", Name: n.Name, Driver: n.Driver, Detail: detail, Managed: managed["network:"+n.Name], Used: usedNets[n.Name]})
 		}
 	}
 	var vols []struct {
@@ -502,7 +503,7 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 	}
 	if err := s.podGet(ctx, "/volumes/json", &vols); err == nil {
 		for _, v := range vols {
-			out = append(out, api.Resource{Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint, Managed: managed["volume:"+v.Name]})
+			out = append(out, api.Resource{Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint, Managed: managed["volume:"+v.Name], Used: usedVols[v.Name]})
 		}
 	}
 	var imgs []struct {
@@ -515,10 +516,55 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 			if name == "" {
 				continue // skip dangling/intermediate images
 			}
-			out = append(out, api.Resource{Kind: "image", Name: name, Detail: humanBytes(im.Size)})
+			out = append(out, api.Resource{Kind: "image", Name: name, Detail: humanBytes(im.Size), Used: usedImgs[name]})
 		}
 	}
 	return out, nil
+}
+
+// resourceUsage flags which networks/volumes/images this scope's containers
+// reference, so a resource row shows used vs unused without a per-row inspect:
+// volumes from `system df` Links, images from container Image (a repo:tag),
+// networks by inspecting each for attached containers. Best-effort.
+func (s *Scope) resourceUsage(ctx context.Context) (nets, vols, imgs map[string]bool) {
+	nets, vols, imgs = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var df struct {
+		Volumes []struct {
+			VolumeName string `json:"VolumeName"`
+			Links      int    `json:"Links"`
+		} `json:"Volumes"`
+	}
+	if err := s.podGet(ctx, "/system/df", &df); err == nil {
+		for _, v := range df.Volumes {
+			if v.Links > 0 {
+				vols[v.VolumeName] = true
+			}
+		}
+	}
+	var cs []struct {
+		Image string `json:"Image"`
+	}
+	if err := s.podGet(ctx, "/containers/json?all=true", &cs); err == nil {
+		for _, c := range cs {
+			if c.Image != "" {
+				imgs[c.Image] = true
+			}
+		}
+	}
+	var nl []struct {
+		Name string `json:"name"`
+	}
+	if err := s.podGet(ctx, "/networks/json", &nl); err == nil {
+		for _, n := range nl {
+			var inspected struct {
+				Containers map[string]any `json:"containers"`
+			}
+			if err := s.podGet(ctx, "/networks/"+n.Name+"/json", &inspected); err == nil && len(inspected.Containers) > 0 {
+				nets[n.Name] = true
+			}
+		}
+	}
+	return nets, vols, imgs
 }
 
 // imageName picks an image's first real tag, or "" for a dangling image.
