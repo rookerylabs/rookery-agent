@@ -56,6 +56,7 @@ module so the control plane and agent never drift. Every request except
 | GET | `/v1/units` | `[]Unit` — Quadlet units + live systemd status |
 | GET | `/v1/containers` | `[]Container` |
 | GET | `/v1/stats` | `[]Stat` |
+| GET | `/v1/metrics` | `HostMetrics` — host CPU/mem/load/disk/net |
 | POST | `/v1/units/{name}/{action}` | start\|stop\|restart\|enable\|disable |
 | POST | `/v1/daemon-reload` | re-run the Quadlet generator |
 
