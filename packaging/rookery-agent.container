@@ -38,6 +38,12 @@ PodmanArgs=--pid=host --uts=host
 Volume=/etc/passwd:/etc/passwd:ro
 Volume=/home:/home
 Volume=/run/user:/run/user
+# Quadlet generators — read-only, for host-generator validation (POST …/validate).
+# Missing paths auto-create as empty dirs (Quadlet podlet pattern) and the probe skips non-executables.
+Volume=/usr/lib/systemd/system-generators:/usr/lib/systemd/system-generators:ro
+Volume=/usr/lib/systemd/user-generators:/usr/lib/systemd/user-generators:ro
+Volume=/usr/libexec/podman:/usr/libexec/podman:ro
+Volume=/usr/lib/podman:/usr/lib/podman:ro
 SecurityLabelDisable=true
 
 [Service]

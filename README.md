@@ -52,13 +52,24 @@ module so the control plane and agent never drift. Every request except
 | Method | Path | Returns |
 |--------|------|---------|
 | GET | `/v1/healthz` | liveness (no auth) |
-| GET | `/v1/info` | scope identity, podman version, counts |
-| GET | `/v1/units` | `[]Unit` — Quadlet units + live systemd status |
-| GET | `/v1/containers` | `[]Container` |
-| GET | `/v1/stats` | `[]Stat` |
+| GET | `/v1/scopes` | `HostInfo` — host identity + all scopes |
+| GET | `/v1/units?scope=` | `[]Unit` — Quadlet units + live systemd status |
+| GET | `/v1/containers?scope=` | `[]Container` |
+| GET | `/v1/stats?scope=` | `[]Stat` |
+| GET | `/v1/resources?scope=` | `[]Resource` — networks/volumes/images |
 | GET | `/v1/metrics` | `HostMetrics` — host CPU/mem/load/disk/net |
-| POST | `/v1/units/{name}/{action}` | start\|stop\|restart\|enable\|disable |
-| POST | `/v1/daemon-reload` | re-run the Quadlet generator |
+| GET | `/v1/gpus` | `[]GPUDevice` |
+| GET | `/v1/units/{name}/file?scope=` | raw Quadlet file |
+| PUT | `/v1/units/{name}/file?scope=` | write file + daemon-reload |
+| DELETE | `/v1/units/{name}/file?scope=` | remove file + daemon-reload |
+| GET | `/v1/units/{name}/logs?scope=` | journal tail |
+| POST | `/v1/units/{name}/validate?scope=` | `ValidateResult` — host generator verdict (available/valid/output/issues) |
+| POST | `/v1/units/{name}/{action}?scope=` | start\|stop\|restart\|enable\|disable |
+| POST | `/v1/daemon-reload?scope=` | re-run the Quadlet generator |
+
+## Generator validation
+
+`POST /v1/units/{name}/validate?scope=` dry-runs the unit through the **host's own** `podman-system-generator --dryrun` (via `QUADLET_UNIT_DIRS` temp dir). The agent execs the host binary directly via read-only bind mounts of `/usr/lib/systemd/system-generators`, `/usr/lib/systemd/user-generators`, `/usr/libexec/podman`, and `/usr/lib/podman` (see `packaging/rookery-agent.container`). Missing source dirs auto-create as empty (Quadlet podlet pattern) and the probe skips non-executables; if the mounted binary cannot exec (e.g. glibc mismatch), the endpoint returns `Available=false` with the exec error — no silent vendored fallback.
 
 ## Security
 

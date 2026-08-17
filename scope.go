@@ -21,6 +21,16 @@ import (
 	api "github.com/rookerylabs/rookery-agent-api"
 )
 
+// GeneratorCandidates lists the host paths probed for the Quadlet generator.
+// Package var so tests can point it at a fixture script — mirrors
+// rhost.GeneratorCandidates and quadlet.GeneratorCandidates.
+var GeneratorCandidates = []string{
+	"/usr/lib/systemd/system-generators/podman-system-generator",
+	"/usr/lib/systemd/user-generators/podman-user-generator",
+	"/usr/libexec/podman/quadlet",
+	"/usr/lib/podman/quadlet",
+}
+
 // Scope is one systemd manager + podman store on this host: the system
 // manager, or a single user's rootless session. A rootful agent holds one per
 // scope on the host; it reaches user scopes by setuid to the user and running
@@ -334,6 +344,124 @@ func (s *Scope) WriteFile(name string, data []byte) error {
 		_ = os.Chown(dst, s.UID, s.UID)
 	}
 	return nil
+}
+
+// Validate dry-runs content through this scope's own Quadlet generator.
+// Semantics mirror quadlet.Validate: absent generator => Available=false,
+// Valid=true; ExitError => Valid=false verdict; other exec error => returned error.
+func (s *Scope) Validate(ctx context.Context, name string, content []byte) (api.ValidateResult, error) {
+	if err := validUnitName(name); err != nil {
+		return api.ValidateResult{}, err
+	}
+	gen := ""
+	for _, p := range GeneratorCandidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+			gen = p
+			break
+		}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			gen = p
+			break
+		}
+	}
+	if gen == "" {
+		return api.ValidateResult{Available: false, Valid: true, Output: "podman quadlet generator not found on this host; skipping validation"}, nil
+	}
+	dir, err := os.MkdirTemp("", "rookery-agent-validate-*")
+	if err != nil {
+		return api.ValidateResult{}, err
+	}
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+		return api.ValidateResult{}, err
+	}
+	args := []string{"-dryrun"}
+	if !s.System {
+		args = append(args, "-user")
+	}
+	cmd := exec.CommandContext(ctx, gen, args...)
+	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
+	out, err := cmd.CombinedOutput()
+	output := strings.TrimSpace(string(out))
+	res := api.ValidateResult{Available: true, Generator: gen, Output: output, Issues: parseAgentDiagnostics(name, output)}
+	if err != nil {
+		if _, isExit := err.(*exec.ExitError); !isExit {
+			return res, err
+		}
+		res.Valid = false
+		return res, nil
+	}
+	res.Valid = true
+	return res, nil
+}
+
+func parseAgentDiagnostics(name, output string) []api.ValidationIssue {
+	if name == "" || strings.TrimSpace(output) == "" {
+		return nil
+	}
+	var out []api.ValidationIssue
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		trimLeft := strings.TrimLeft(raw, " \t")
+		if strings.HasPrefix(trimLeft, "^") || strings.HasPrefix(trimLeft, "~") {
+			continue
+		}
+		idx := strings.Index(line, name)
+		if idx == -1 {
+			continue
+		}
+		rest := line[idx+len(name):]
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = rest[1:]
+		rest = strings.TrimLeft(rest, " \t")
+		if rest == "" {
+			continue
+		}
+		ln, col, msg, hasPos := parseAgentPosition(rest)
+		if hasPos {
+			if msg == "" {
+				continue
+			}
+			out = append(out, api.ValidationIssue{Line: ln, Col: col, Message: msg})
+			continue
+		}
+		if rest == "^" || strings.HasPrefix(rest, "^") {
+			continue
+		}
+		out = append(out, api.ValidationIssue{Message: rest})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseAgentPosition(s string) (line, col int, msg string, ok bool) {
+	firstColon := strings.Index(s, ":")
+	if firstColon == -1 {
+		return 0, 0, "", false
+	}
+	first := strings.TrimSpace(s[:firstColon])
+	ln, err := strconv.Atoi(first)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	remainder := strings.TrimLeft(s[firstColon+1:], " \t")
+	secondColon := strings.Index(remainder, ":")
+	if secondColon != -1 {
+		second := strings.TrimSpace(remainder[:secondColon])
+		if cn, err2 := strconv.Atoi(second); err2 == nil {
+			msg = strings.TrimSpace(remainder[secondColon+1:])
+			return ln, cn, msg, true
+		}
+	}
+	msg = strings.TrimSpace(remainder)
+	return ln, 0, msg, true
 }
 
 func (s *Scope) RemoveFile(name string) error {

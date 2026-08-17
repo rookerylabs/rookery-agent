@@ -108,6 +108,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
 	mux.HandleFunc("DELETE "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleDeleteFile))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/validate", s.auth(s.handleValidate))
 	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/{action}", s.auth(s.handleAction))
 	return mux
 }
@@ -315,6 +316,24 @@ func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte(out))
+}
+
+func (s *server) handleValidate(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	res, err := sc.Validate(r.Context(), r.PathValue("name"), data)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, res)
 }
 
 func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
