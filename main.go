@@ -253,7 +253,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathStats, s.auth(s.handleStats))
 	mux.HandleFunc("GET "+api.PathResources, s.auth(s.handleResources))
 	mux.HandleFunc("DELETE "+api.PathResources, s.auth(s.handleDeleteResource))
-	mux.HandleFunc("GET "+api.PathResources+"/inspect", s.auth(s.handleInspectResource))
+	mux.HandleFunc("GET "+api.PathResourcesInspect, s.auth(s.handleInspectResource))
 	mux.HandleFunc("GET "+api.PathMetrics, s.auth(s.handleMetrics))
 	mux.HandleFunc("GET "+api.PathGPUs, s.auth(s.handleGPUs))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
@@ -387,7 +387,7 @@ func (s *server) handleInspectResource(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
 	defer cancel()
-	raw, err := sc.InspectRaw(ctx, r.URL.Query().Get("kind"), r.URL.Query().Get("name"))
+	raw, err := sc.InspectRaw(ctx, r.URL.Query().Get(api.KindParam), r.URL.Query().Get(api.NameParam))
 	if err != nil {
 		httpErr(w, r, err)
 		return
@@ -401,7 +401,7 @@ func (s *server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 	if sc == nil {
 		return
 	}
-	kind, name := r.URL.Query().Get("kind"), r.URL.Query().Get("name")
+	kind, name := r.URL.Query().Get(api.KindParam), r.URL.Query().Get(api.NameParam)
 	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
 	defer cancel()
 	if err := sc.DeleteResource(ctx, kind, name); err != nil {
@@ -500,7 +500,7 @@ func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lines := 0
-	if rawLines := r.URL.Query().Get("lines"); rawLines != "" {
+	if rawLines := r.URL.Query().Get(api.LinesParam); rawLines != "" {
 		n, err := strconv.Atoi(rawLines)
 		if err != nil || n < 0 {
 			httpErrCode(w, http.StatusBadRequest, "invalid lines parameter")
@@ -510,7 +510,7 @@ func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
 	defer cancel()
-	out, err := sc.Logs(ctx, r.PathValue("name"), lines, r.URL.Query().Get("since"))
+	out, err := sc.Logs(ctx, r.PathValue("name"), lines, r.URL.Query().Get(api.SinceParam))
 	if err != nil {
 		httpErr(w, r, err)
 		return
