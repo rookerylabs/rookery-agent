@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -125,4 +126,30 @@ func TestHostMetricsWiresDiskNet(t *testing.T) {
 	if m.NetTxBytesSec != -1 && m.NetTxBytesSec < 0 {
 		t.Errorf("NetTxBytesSec = %v, want -1 or >= 0", m.NetTxBytesSec)
 	}
+}
+
+func TestNetRatesConcurrency(t *testing.T) {
+	netMu.Lock()
+	prevNetRx = 0
+	prevNetTx = 0
+	prevNetAt = time.Time{}
+	netMu.Unlock()
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				rx, tx := netRates()
+				if rx != -1 && rx < 0 {
+					t.Errorf("unexpected negative rx rate: %v", rx)
+				}
+				if tx != -1 && tx < 0 {
+					t.Errorf("unexpected negative tx rate: %v", tx)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

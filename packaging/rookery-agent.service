@@ -6,10 +6,22 @@
 #   loginctl enable-linger <each managed user>   # so their --user manager exists
 #   systemctl daemon-reload && systemctl enable --now rookery-agent
 #
-# Running as root on the host is deliberate: reaching a user's session
-# (systemctl --user --machine user@.host) and podman socket is all native
-# there — no ssh, no cross-host D-Bus. Run as a non-root user instead and the
-# agent serves only that user's own scope.
+# Running as root on the host is deliberate: reaching each user's session via
+# setuid `systemctl --user` and verified per-user podman sockets is all native
+# — no ssh, no machined, no cross-host D-Bus. Run as a non-root user instead
+# and the agent serves only that user's own scope.
+#
+# By default the agent listens on 127.0.0.1:7666 (loopback only). To expose it
+# to a remote control plane:
+#   1. Preferred (TLS 1.3 / optional mTLS):
+#        Environment=ROOKERY_AGENT_LISTEN=<host-or-lan-ip>:7666
+#        Environment=ROOKERY_AGENT_TLS_CERT=/etc/rookery-agent/tls.crt
+#        Environment=ROOKERY_AGENT_TLS_KEY=/etc/rookery-agent/tls.key
+#        # Optional mTLS:
+#        # Environment=ROOKERY_AGENT_TLS_CLIENT_CA=/etc/rookery-agent/ca.crt
+#   2. Encrypted overlay only (WireGuard / Tailscale IP, never 0.0.0.0):
+#        Environment=ROOKERY_AGENT_LISTEN=<tailscale-or-wg-ip>:7666
+#        Environment=ROOKERY_AGENT_ALLOW_INSECURE_HTTP=true
 
 [Unit]
 Description=Rookery agent — serves every scope on this host to a Rookery control plane
@@ -18,13 +30,37 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Bind the tailnet/LAN so the control plane on another host can reach it;
-# protect with the token (and a firewall / tailnet ACL).
-Environment=ROOKERY_AGENT_LISTEN=0.0.0.0:7666
+# Safe loopback default. See header comments for TLS or WireGuard/Tailscale.
+Environment=ROOKERY_AGENT_LISTEN=127.0.0.1:7666
 Environment=ROOKERY_AGENT_TOKEN_FILE=/etc/rookery-agent/token
+# Environment=ROOKERY_AGENT_TLS_CERT=/etc/rookery-agent/tls.crt
+# Environment=ROOKERY_AGENT_TLS_KEY=/etc/rookery-agent/tls.key
+# Environment=ROOKERY_AGENT_TLS_CLIENT_CA=/etc/rookery-agent/ca.crt
+# Environment=ROOKERY_AGENT_ALLOW_INSECURE_HTTP=true
 ExecStart=/usr/local/bin/rookery-agent
 Restart=always
 RestartSec=2
+
+# Systemd sandboxing compatible with rootful multi-scope setuid management.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/containers/systemd /home /run/podman /run/user /run/systemd /run/dbus
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

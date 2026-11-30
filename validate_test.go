@@ -110,4 +110,48 @@ exit 1`)
 			t.Fatalf("issues %+v", res.Issues)
 		}
 	})
+
+	t.Run("non-executable generator skipped", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := filepath.Join(tmp, "nonexec-gen")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		GeneratorCandidates = []string{p}
+		sc := &Scope{ID: "system", System: true}
+		res, err := sc.Validate(context.Background(), "x.container", []byte("hi"))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.Available {
+			t.Fatalf("expected non-executable generator to be skipped, got %+v", res)
+		}
+	})
+
+	t.Run("strips ROOKERY_AGENT_ env vars", func(t *testing.T) {
+		t.Setenv("ROOKERY_AGENT_TOKEN", "super-secret-token")
+		t.Setenv("ROOKERY_AGENT_EXTRA", "also-secret")
+		tmp := t.TempDir()
+		envFile := filepath.Join(tmp, "env.txt")
+		gen := writeFakeAgentGen(t, tmp, `env > "`+envFile+`"
+exit 0`)
+		GeneratorCandidates = []string{gen}
+		for _, sc := range []*Scope{
+			{ID: "system", System: true},
+			{ID: "bob", User: "bob", System: false, UID: os.Getuid(), GID: os.Getgid(), Home: tmp},
+		} {
+			if _, err := sc.Validate(context.Background(), "x.container", []byte("[Container]\nImage=x\n")); err != nil {
+				t.Fatalf("scope %s: %v", sc.ID, err)
+			}
+			got, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(got), "\n") {
+				if strings.HasPrefix(line, "ROOKERY_AGENT_") || strings.Contains(line, "super-secret-token") {
+					t.Fatalf("scope %s leaked ROOKERY_AGENT_ env line: %s", sc.ID, line)
+				}
+			}
+		}
+	})
 }

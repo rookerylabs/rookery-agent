@@ -138,6 +138,8 @@ func parseNetDev(content string) (rx, tx uint64, ok bool) {
 }
 
 func netRates() (rxSec, txSec float64) {
+	netMu.Lock()
+	defer netMu.Unlock()
 	b, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		return -1, -1
@@ -147,8 +149,6 @@ func netRates() (rxSec, txSec float64) {
 		return -1, -1
 	}
 	now := time.Now()
-	netMu.Lock()
-	defer netMu.Unlock()
 	if prevNetAt.IsZero() {
 		prevNetRx, prevNetTx, prevNetAt = rx, tx, now
 		return -1, -1
@@ -237,14 +237,17 @@ func detectNvidia(ctx context.Context) []api.GPUDevice {
 	if err != nil {
 		return nil
 	}
-	out, err := exec.CommandContext(ctx, smi,
+	cmd := exec.CommandContext(ctx, smi,
 		"--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
-		"--format=csv,noheader,nounits").Output()
-	if err != nil {
+		"--format=csv,noheader,nounits")
+	cmd.Env = sanitizedEnv()
+	stdout := &limitedBuffer{limit: maxSubprocessOutputBytes}
+	cmd.Stdout = stdout
+	if err := cmd.Run(); err != nil {
 		return nil
 	}
 	var devices []api.GPUDevice
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		fields := strings.Split(line, ",")
 		if len(fields) != 5 {
 			continue

@@ -3,23 +3,100 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	api "github.com/rookerylabs/rookery-agent-api"
 )
+
+const (
+	maxSubprocessOutputBytes = 8 << 20  // 8 MiB cap on subprocess stdout/stderr
+	maxPodmanRespBytes       = 16 << 20 // 16 MiB cap on Podman HTTP responses
+	maxQuadletReadBytes      = 4 << 20  // 4 MiB cap on Quadlet file reads
+	maxLogLines              = 10000
+	defaultLogLines          = 200
+)
+
+var validUnitStemRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,200}$`)
+
+// validationError represents a client input validation error (HTTP 400).
+type validationError struct {
+	msg string
+}
+
+func (e *validationError) Error() string { return e.msg }
+
+func errValidation(format string, args ...any) error {
+	return &validationError{msg: fmt.Sprintf(format, args...)}
+}
+
+// limitedBuffer caps bytes buffered in memory while still reporting all input
+// bytes as consumed so child processes do not fail with EPIPE.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) > rem {
+		p = p[:rem]
+		b.truncated = true
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
+// sanitizedEnv returns the current environment with all ROOKERY_AGENT_*
+// variables stripped, plus any extra key=value entries.
+func sanitizedEnv(extra ...string) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+len(extra))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "ROOKERY_AGENT_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
+}
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("response exceeds %d byte limit", limit)
+	}
+	return b, nil
+}
 
 // GeneratorCandidates lists the host paths probed for the Quadlet generator.
 // Package var so tests can point it at a fixture script — mirrors
@@ -51,15 +128,120 @@ type Scope struct {
 func newScope(id, user string, system bool, uid, gid int, home, quadletDir, sock string) *Scope {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if !system && os.Geteuid() == 0 {
+				if err := verifyUserSocketPath(sock, uid); err != nil {
+					return nil, err
+				}
+			}
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			conn, err := d.DialContext(ctx, "unix", sock)
+			if err != nil {
+				return nil, err
+			}
+			if !system && os.Geteuid() == 0 {
+				if err := verifyPeerCred(conn, uid); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
 		},
 	}
 	return &Scope{
 		ID: id, User: user, System: system, UID: uid, GID: gid, Home: home,
 		QuadletDir: quadletDir, sock: sock,
-		pod: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		pod: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
+}
+
+func statUID(fi os.FileInfo) (uint32, error) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("unsupported stat_t")
+	}
+	return st.Uid, nil
+}
+
+// verifyUserSocketPath verifies that /run/user/<uid>, podman/, and podman.sock
+// are not symlinks and are owned by uid before connecting as root.
+func verifyUserSocketPath(sock string, uid int) error {
+	cleanSock := filepath.Clean(sock)
+	podmanDir := filepath.Dir(cleanSock)
+	runUserDir := filepath.Dir(podmanDir)
+
+	for _, dir := range []string{runUserDir, podmanDir} {
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("stat socket dir %s: %w", dir, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in socket path %s", dir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("socket parent %s is not a directory", dir)
+		}
+		owner, err := statUID(fi)
+		if err != nil {
+			return err
+		}
+		if owner != uint32(uid) {
+			return fmt.Errorf("socket dir %s owned by uid %d, expected %d", dir, owner, uid)
+		}
+	}
+
+	fi, err := os.Lstat(cleanSock)
+	if err != nil {
+		return fmt.Errorf("stat socket %s: %w", cleanSock, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink socket %s", cleanSock)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("path %s is not a unix socket", cleanSock)
+	}
+	owner, err := statUID(fi)
+	if err != nil {
+		return err
+	}
+	if owner != uint32(uid) {
+		return fmt.Errorf("socket %s owned by uid %d, expected %d", cleanSock, owner, uid)
+	}
+	return nil
+}
+
+// verifyPeerCred checks SO_PEERCRED on a connected unix socket so a root agent
+// never talks to a listener owned by a different user.
+func verifyPeerCred(conn net.Conn, expectedUID int) error {
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return errors.New("podman connection is not a unix socket")
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("unix syscall conn: %w", err)
+	}
+	var (
+		ucred   *syscall.Ucred
+		sockErr error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		ucred, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return fmt.Errorf("unix control: %w", err)
+	}
+	if sockErr != nil {
+		return fmt.Errorf("SO_PEERCRED: %w", sockErr)
+	}
+	if ucred.Uid != uint32(expectedUID) {
+		return fmt.Errorf("peer uid %d does not match scope uid %d", ucred.Uid, expectedUID)
+	}
+	return nil
 }
 
 // Host is every scope the agent serves, keyed by Scope.ID.
@@ -69,6 +251,12 @@ type Host struct {
 }
 
 func (h *Host) add(s *Scope) {
+	if s == nil || s.ID == "" {
+		return
+	}
+	if _, exists := h.scopes[s.ID]; exists {
+		return
+	}
 	h.scopes[s.ID] = s
 	h.order = append(h.order, s.ID)
 }
@@ -77,17 +265,31 @@ func (h *Host) add(s *Scope) {
 func (h *Host) Get(id string) *Scope { return h.scopes[id] }
 
 // discoverScopes enumerates the host's scopes. As root: the system scope plus
-// every human user (uid ≥ 1000) with a Quadlet tree — that user's rootless
+// every human user (uid >= 1000) with a Quadlet tree — that user's rootless
 // session. As non-root: only this process's own scope, so a user can still run
 // an agent for just themselves.
 func discoverScopes(systemQuadlet, systemSock string) *Host {
 	h := &Host{scopes: map[string]*Scope{}}
 	if os.Geteuid() != 0 {
-		u, _ := user.Current()
+		uid := os.Getuid()
+		gid := os.Getgid()
+		username := strconv.Itoa(uid)
 		home, _ := os.UserHomeDir()
-		uid, _ := strconv.Atoi(u.Uid)
-		gid, _ := strconv.Atoi(u.Gid)
-		h.add(newScope(u.Username, u.Username, false, uid, gid, home,
+		if u, err := user.Current(); err == nil && u != nil {
+			if u.Username != "" {
+				username = u.Username
+			}
+			if parsedUID, err := strconv.Atoi(u.Uid); err == nil && parsedUID >= 0 {
+				uid = parsedUID
+			}
+			if parsedGID, err := strconv.Atoi(u.Gid); err == nil && parsedGID >= 0 {
+				gid = parsedGID
+			}
+			if home == "" {
+				home = u.HomeDir
+			}
+		}
+		h.add(newScope(username, username, false, uid, gid, home,
 			filepath.Join(home, ".config", "containers", "systemd"),
 			userSock(uid)))
 		return h
@@ -95,10 +297,13 @@ func discoverScopes(systemQuadlet, systemSock string) *Host {
 	h.add(newScope(api.SystemScopeID, "", true, 0, 0, "/root", systemQuadlet, systemSock))
 	for _, u := range quadletUsers() {
 		uid, err := strconv.Atoi(u.Uid)
-		if err != nil {
+		if err != nil || uid < 0 {
 			continue
 		}
-		gid, _ := strconv.Atoi(u.Gid)
+		gid, err := strconv.Atoi(u.Gid)
+		if err != nil || gid < 0 {
+			continue
+		}
 		h.add(newScope(u.Username, u.Username, false, uid, gid, u.HomeDir,
 			filepath.Join(u.HomeDir, ".config", "containers", "systemd"),
 			userSock(uid)))
@@ -111,8 +316,8 @@ func userSock(uid int) string {
 }
 
 // quadletUsers scans /etc/passwd for human accounts (uid 1000–60000) whose
-// home has a ~/.config/containers/systemd tree — i.e. someone running rootless
-// Quadlets. Mirrors the control plane's own user discovery.
+// home has a safe ~/.config/containers/systemd tree — i.e. someone running
+// rootless Quadlets. Mirrors the control plane's own user discovery.
 func quadletUsers() []*user.User {
 	data, err := os.ReadFile("/etc/passwd")
 	if err != nil {
@@ -124,18 +329,179 @@ func quadletUsers() []*user.User {
 		if len(f) < 6 {
 			continue
 		}
+		username := f[0]
+		if username == "" || username == api.SystemScopeID {
+			continue
+		}
 		uid, err := strconv.Atoi(f[2])
 		if err != nil || uid < 1000 || uid > 60000 {
 			continue
 		}
-		home := f[5]
-		if _, err := os.Stat(filepath.Join(home, ".config", "containers", "systemd")); err != nil {
+		gid, err := strconv.Atoi(f[3])
+		if err != nil || gid < 0 {
 			continue
 		}
-		out = append(out, &user.User{Uid: f[2], Gid: f[3], Username: f[0], HomeDir: home})
+		home := f[5]
+		quadletDir := filepath.Join(home, ".config", "containers", "systemd")
+		if err := verifyUserPathChain(home, quadletDir, uid); err != nil {
+			continue
+		}
+		out = append(out, &user.User{Uid: f[2], Gid: f[3], Username: username, HomeDir: home})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
 	return out
+}
+
+// ---- Symlink-safe user-scope directory validation --------------------------
+
+func verifyDirOwnedBy(path string, uid int) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink in user path %s", path)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("user path %s is not a directory", path)
+	}
+	owner, err := statUID(fi)
+	if err != nil {
+		return err
+	}
+	if owner != uint32(uid) {
+		return fmt.Errorf("user path %s owned by uid %d, expected %d", path, owner, uid)
+	}
+	return nil
+}
+
+// verifyUserPathChain checks that home and every path component under home up
+// to target exists, is not a symlink, is a directory, and is owned by uid.
+func verifyUserPathChain(home, target string, uid int) error {
+	cleanHome := filepath.Clean(home)
+	cleanTarget := filepath.Clean(target)
+	if cleanHome == "" || !filepath.IsAbs(cleanHome) || !filepath.IsAbs(cleanTarget) {
+		return fmt.Errorf("user paths must be absolute")
+	}
+	if err := verifyDirOwnedBy(cleanHome, uid); err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(cleanHome, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("quadlet dir %s escapes user home %s", cleanTarget, cleanHome)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := cleanHome
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if err := verifyDirOwnedBy(cur, uid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureUserPathChain verifies home and creates any missing components under
+// home up to target with mode 0o700 and ownership uid:gid (via fd-based Fchown).
+func ensureUserPathChain(home, target string, uid, gid int) error {
+	cleanHome := filepath.Clean(home)
+	cleanTarget := filepath.Clean(target)
+	if cleanHome == "" || !filepath.IsAbs(cleanHome) || !filepath.IsAbs(cleanTarget) {
+		return fmt.Errorf("user paths must be absolute")
+	}
+	if err := verifyDirOwnedBy(cleanHome, uid); err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(cleanHome, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("quadlet dir %s escapes user home %s", cleanTarget, cleanHome)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := cleanHome
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		err := verifyDirOwnedBy(cur, uid)
+		if err == nil {
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Mkdir(cur, 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if os.Geteuid() == 0 && uid > 0 {
+			fd, err := syscall.Open(cur, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				return err
+			}
+			fchownErr := syscall.Fchown(fd, uid, gid)
+			fchmodErr := syscall.Fchmod(fd, 0o700)
+			closeErr := syscall.Close(fd)
+			if fchownErr != nil {
+				return fchownErr
+			}
+			if fchmodErr != nil {
+				return fchmodErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		}
+		if err := verifyDirOwnedBy(cur, uid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Scope) openQuadletRoot(create bool) (*os.Root, error) {
+	if !s.System && os.Geteuid() == 0 {
+		if create {
+			if err := ensureUserPathChain(s.Home, s.QuadletDir, s.UID, s.GID); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := verifyUserPathChain(s.Home, s.QuadletDir, s.UID); err != nil {
+				return nil, err
+			}
+		}
+	} else if create {
+		dirMode := os.FileMode(0o700)
+		if s.System {
+			dirMode = 0o750
+		}
+		if err := os.MkdirAll(s.QuadletDir, dirMode); err != nil {
+			return nil, err
+		}
+	}
+	root, err := os.OpenRoot(s.QuadletDir)
+	if err != nil {
+		return nil, err
+	}
+	if !s.System && os.Geteuid() == 0 {
+		fi, err := root.Lstat(".")
+		if err != nil {
+			_ = root.Close()
+			return nil, err
+		}
+		owner, err := statUID(fi)
+		if err != nil || !fi.IsDir() || owner != uint32(s.UID) {
+			_ = root.Close()
+			return nil, fmt.Errorf("quadlet root ownership verification failed")
+		}
+	}
+	return root, nil
 }
 
 // ---- Quadlet discovery -----------------------------------------------------
@@ -156,20 +522,47 @@ func unitOf(name string) (kind, service string, ok bool) {
 	if !found {
 		return "", "", false
 	}
-	return m.kind, strings.TrimSuffix(name, ext) + m.suffix, true
+	stem := strings.TrimSuffix(name, ext)
+	if stem == "" {
+		return "", "", false
+	}
+	return m.kind, stem + m.suffix, true
 }
 
 func (s *Scope) discover() ([]api.Unit, error) {
-	entries, err := os.ReadDir(s.QuadletDir)
+	root, err := s.openQuadletRoot(false)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	defer root.Close()
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
 	var units []api.Unit
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if e.Type() == 0 {
+			fi, err := root.Lstat(e.Name())
+			if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				continue
+			}
+		} else if !e.Type().IsRegular() {
+			continue
+		}
+		if validUnitName(e.Name()) != nil {
 			continue
 		}
 		kind, service, ok := unitOf(e.Name())
@@ -223,11 +616,13 @@ func (s *Scope) systemctl(ctx context.Context, args ...string) (string, error) {
 
 // runAsUser runs a command as the scope's user with their session environment,
 // so `systemctl --user` / `journalctl --user` connect to that user's manager
-// socket directly. The agent is root, so it can drop to the user's uid/gid.
+// socket directly. When running as root, the agent drops to the user's uid/gid.
 func (s *Scope) runAsUser(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID)},
+	if os.Geteuid() == 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID)},
+		}
 	}
 	xdg := fmt.Sprintf("/run/user/%d", s.UID)
 	cmd.Env = []string{
@@ -236,8 +631,9 @@ func (s *Scope) runAsUser(ctx context.Context, name string, args ...string) (str
 		"HOME=" + s.Home,
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	stdout := &limitedBuffer{limit: maxSubprocessOutputBytes}
+	stderr := &limitedBuffer{limit: maxSubprocessOutputBytes}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
@@ -252,6 +648,7 @@ func (s *Scope) status(ctx context.Context, services []string) (map[string]api.S
 	args := append([]string{
 		"show",
 		"--property=Id,LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,NRestarts",
+		"--",
 	}, services...)
 	out, err := s.systemctl(ctx, args...)
 	if err != nil {
@@ -289,9 +686,12 @@ func parseShow(out string) map[string]api.Status {
 
 func (s *Scope) Action(ctx context.Context, service, action string) error {
 	if !api.ValidAction(action) {
-		return fmt.Errorf("unknown action %q", action)
+		return errValidation("unknown action %q", action)
 	}
-	_, err := s.systemctl(ctx, action, service)
+	if service == "" || strings.HasPrefix(service, "-") || strings.ContainsAny(service, "*?[/\\\r\n\x00") {
+		return errValidation("invalid service name %q", service)
+	}
+	_, err := s.systemctl(ctx, action, "--", service)
 	return err
 }
 
@@ -306,43 +706,121 @@ func (s *Scope) ReadFile(name string) ([]byte, error) {
 	if err := validUnitName(name); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(filepath.Join(s.QuadletDir, name))
+	root, err := s.openQuadletRoot(false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing symlink or non-regular file %q", name)
+	}
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+
+	fd, err := syscall.Openat(int(dirFile.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+
+	fi, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular file %q", name)
+	}
+	return readLimited(f, maxQuadletReadBytes)
 }
 
-// WriteFile writes a Quadlet file atomically. For a user scope the agent runs
-// as root, so it chowns the file to that user — the user's generator and
-// podman must own their units.
+func randomTempName() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return ".rookery-agent-" + hex.EncodeToString(b[:]) + ".tmp", nil
+}
+
+// WriteFile writes a Quadlet file atomically with mode 0o600 inside a pinned
+// directory root. For a user scope when running as root, ownership is set on
+// the open temp file descriptor (with s.UID and s.GID) before Close and Rename.
 func (s *Scope) WriteFile(name string, data []byte) error {
 	if err := validUnitName(name); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.QuadletDir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.QuadletDir, ".rookery-agent-*.tmp")
+	root, err := s.openQuadletRoot(true)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer root.Close()
+
+	if fi, err := root.Lstat(name); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", name)
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
+
+	tmpName, err := randomTempName()
+	if err != nil {
+		return err
+	}
+	tmp, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = root.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if !s.System && os.Geteuid() == 0 && s.UID > 0 {
+		if err := tmp.Chown(s.UID, s.GID); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	dst := filepath.Join(s.QuadletDir, name)
-	if err := os.Rename(tmpName, dst); err != nil {
+
+	if fi, err := root.Lstat(name); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", name)
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if !s.System && s.UID > 0 {
-		_ = os.Chown(dst, s.UID, s.UID)
+
+	if err := root.Rename(tmpName, name); err != nil {
+		return err
 	}
+	renamed = true
 	return nil
 }
 
@@ -359,10 +837,6 @@ func (s *Scope) Validate(ctx context.Context, name string, content []byte) (api.
 			gen = p
 			break
 		}
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			gen = p
-			break
-		}
 	}
 	if gen == "" {
 		return api.ValidateResult{Available: false, Valid: true, Output: "podman quadlet generator not found on this host; skipping validation"}, nil
@@ -372,20 +846,64 @@ func (s *Scope) Validate(ctx context.Context, name string, content []byte) (api.
 		return api.ValidateResult{}, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+
+	unitPath := filepath.Join(dir, name)
+	f, err := os.OpenFile(unitPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
 		return api.ValidateResult{}, err
 	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return api.ValidateResult{}, err
+	}
+	if !s.System && os.Geteuid() == 0 {
+		if err := f.Chown(s.UID, s.GID); err != nil {
+			_ = f.Close()
+			return api.ValidateResult{}, err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return api.ValidateResult{}, err
+	}
+	if !s.System && os.Geteuid() == 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return api.ValidateResult{}, err
+		}
+		if err := os.Chown(dir, s.UID, s.GID); err != nil {
+			return api.ValidateResult{}, err
+		}
+	}
+
 	args := []string{"-dryrun"}
 	if !s.System {
 		args = append(args, "-user")
 	}
 	cmd := exec.CommandContext(ctx, gen, args...)
-	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+dir)
-	out, err := cmd.CombinedOutput()
-	output := strings.TrimSpace(string(out))
+	if !s.System {
+		if os.Geteuid() == 0 {
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID)},
+			}
+		}
+		xdg := fmt.Sprintf("/run/user/%d", s.UID)
+		cmd.Env = []string{
+			"XDG_RUNTIME_DIR=" + xdg,
+			"HOME=" + s.Home,
+			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"QUADLET_UNIT_DIRS=" + dir,
+		}
+	} else {
+		cmd.Env = sanitizedEnv("QUADLET_UNIT_DIRS=" + dir)
+	}
+	outBuf := &limitedBuffer{limit: maxSubprocessOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	err = cmd.Run()
+	output := strings.TrimSpace(outBuf.String())
 	res := api.ValidateResult{Available: true, Generator: gen, Output: output, Issues: parseAgentDiagnostics(name, output)}
 	if err != nil {
-		if _, isExit := err.(*exec.ExitError); !isExit {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
 			return res, err
 		}
 		res.Valid = false
@@ -468,22 +986,61 @@ func (s *Scope) RemoveFile(name string) error {
 	if err := validUnitName(name); err != nil {
 		return err
 	}
-	return os.Remove(filepath.Join(s.QuadletDir, name))
+	root, err := s.openQuadletRoot(false)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove symlink or non-regular file %q", name)
+	}
+	return root.Remove(name)
+}
+
+func clampLogLines(lines int) int {
+	if lines <= 0 {
+		return defaultLogLines
+	}
+	if lines > maxLogLines {
+		return maxLogLines
+	}
+	return lines
+}
+
+func validSince(since string) error {
+	if since == "" {
+		return nil
+	}
+	if len(since) > 128 || strings.HasPrefix(since, "-") {
+		return errValidation("invalid since parameter")
+	}
+	for _, r := range since {
+		if r < 0x20 || r == 0x7f {
+			return errValidation("invalid since parameter")
+		}
+	}
+	return nil
 }
 
 // Logs returns the journal for a unit. For a user scope it filters the journal
 // by the user's unit and uid, which the root agent can read.
 func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) (string, error) {
-	_, service, ok := unitOf(name)
-	if !ok {
-		return "", fmt.Errorf("not a quadlet unit: %q", name)
+	if err := validUnitName(name); err != nil {
+		return "", err
 	}
-	if lines <= 0 {
-		lines = 200
+	if err := validSince(since); err != nil {
+		return "", err
 	}
+	_, service, _ := unitOf(name)
+	lines = clampLogLines(lines)
 	tail := []string{"--no-pager", "-n", strconv.Itoa(lines)}
 	if since != "" {
-		tail = append(tail, "--since", since)
+		tail = append(tail, "--since="+since)
 	}
 	if s.System {
 		return run(ctx, "journalctl", append([]string{"-u", service}, tail...)...)
@@ -492,11 +1049,39 @@ func (s *Scope) Logs(ctx context.Context, name string, lines int, since string) 
 }
 
 func validUnitName(name string) error {
-	if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
-		return fmt.Errorf("invalid unit name %q", name)
+	if name == "" || strings.Contains(name, "..") {
+		return errValidation("invalid unit name %q", name)
 	}
-	if _, _, ok := unitOf(name); !ok {
-		return fmt.Errorf("not a quadlet file: %q", name)
+	ext := filepath.Ext(name)
+	if _, found := kindService[ext]; !found {
+		return errValidation("not a quadlet file: %q", name)
+	}
+	stem := strings.TrimSuffix(name, ext)
+	if !validUnitStemRe.MatchString(stem) {
+		return errValidation("invalid unit name %q", name)
+	}
+	return nil
+}
+
+func validResourceName(kind, name string) error {
+	switch kind {
+	case "network", "volume", "image":
+	default:
+		return errValidation("unknown resource kind %q", kind)
+	}
+	if name == "" || len(name) > 512 {
+		return errValidation("invalid resource name")
+	}
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "?#\\") {
+		return errValidation("invalid resource name")
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return errValidation("invalid resource name")
+		}
+	}
+	if (kind == "network" || kind == "volume") && strings.Contains(name, "/") {
+		return errValidation("invalid resource name")
 	}
 	return nil
 }
@@ -516,7 +1101,7 @@ func (s *Scope) podGetRaw(ctx context.Context, path string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("podman GET %s: %s", path, resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	return readLimited(resp.Body, maxPodmanRespBytes)
 }
 
 func (s *Scope) podDelete(ctx context.Context, path string) error {
@@ -530,7 +1115,7 @@ func (s *Scope) podDelete(ctx context.Context, path string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("podman DELETE %s: %s: %s", path, resp.Status, bytes.TrimSpace(body))
 	}
 	return nil
@@ -538,30 +1123,37 @@ func (s *Scope) podDelete(ctx context.Context, path string) error {
 
 // InspectRaw returns the raw podman inspect JSON for a network/volume/image.
 func (s *Scope) InspectRaw(ctx context.Context, kind, name string) ([]byte, error) {
+	if err := validResourceName(kind, name); err != nil {
+		return nil, err
+	}
+	escaped := url.PathEscape(name)
 	switch kind {
 	case "network":
-		return s.podGetRaw(ctx, "/networks/"+name+"/json")
+		return s.podGetRaw(ctx, "/networks/"+escaped+"/json")
 	case "volume":
-		return s.podGetRaw(ctx, "/volumes/"+name+"/json")
+		return s.podGetRaw(ctx, "/volumes/"+escaped+"/json")
 	case "image":
-		return s.podGetRaw(ctx, "/images/"+name+"/json")
+		return s.podGetRaw(ctx, "/images/"+escaped+"/json")
 	}
-	return nil, fmt.Errorf("unknown resource kind %q", kind)
+	return nil, errValidation("unknown resource kind %q", kind)
 }
 
 // DeleteResource removes a podman network, volume, or image from this scope's
-// store. The image name may carry slashes (a repo path), which podman's greedy
-// route accepts unescaped.
+// store.
 func (s *Scope) DeleteResource(ctx context.Context, kind, name string) error {
+	if err := validResourceName(kind, name); err != nil {
+		return err
+	}
+	escaped := url.PathEscape(name)
 	switch kind {
 	case "network":
-		return s.podDelete(ctx, "/networks/"+name)
+		return s.podDelete(ctx, "/networks/"+escaped)
 	case "volume":
-		return s.podDelete(ctx, "/volumes/"+name)
+		return s.podDelete(ctx, "/volumes/"+escaped)
 	case "image":
-		return s.podDelete(ctx, "/images/"+name)
+		return s.podDelete(ctx, "/images/"+escaped)
 	}
-	return fmt.Errorf("unknown resource kind %q", kind)
+	return errValidation("unknown resource kind %q", kind)
 }
 
 func (s *Scope) podGet(ctx context.Context, path string, out any) error {
@@ -583,17 +1175,17 @@ func (s *Scope) Containers(ctx context.Context) ([]api.Container, error) {
 		if out[i].State != "running" {
 			continue
 		}
-		if raw, err := s.podGetRaw(ctx, "/containers/"+out[i].ID+"/json"); err == nil {
+		if raw, err := s.podGetRaw(ctx, "/containers/"+url.PathEscape(out[i].ID)+"/json"); err == nil {
 			out[i].Health = inspectHealth(raw)
 		}
 	}
 	return out, nil
 }
 
-// Resources lists this scope's live podman networks and volumes, tagging each
-// managed when a .network/.volume unit in the scope owns it (matched by name,
-// incl. Quadlet's "systemd-" prefix). The unit scan is file-only (no systemd),
-// so it stays cheap. ponytail: name heuristic; misses explicit NetworkName=.
+// Resources lists this scope's live podman networks, volumes, and images,
+// tagging each managed when a .network/.volume unit in the scope owns it
+// (matched by name, incl. Quadlet's "systemd-" prefix). The unit scan is
+// file-only (no systemd), so it stays cheap.
 func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 	managed := map[string]bool{}
 	if units, err := s.discover(); err == nil {
@@ -606,8 +1198,7 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 			managed[u.Kind+":systemd-"+base] = true
 		}
 	}
-	out := []api.Resource{}
-	usedNets, usedVols, usedImgs := s.resourceUsage(ctx)
+
 	var nets []struct {
 		Name    string `json:"name"`
 		Driver  string `json:"driver"`
@@ -615,37 +1206,58 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 			Subnet string `json:"subnet"`
 		} `json:"subnets"`
 	}
-	if err := s.podGet(ctx, "/networks/json", &nets); err == nil {
-		for _, n := range nets {
-			detail := ""
-			if len(n.Subnets) > 0 {
-				detail = n.Subnets[0].Subnet
-			}
-			out = append(out, api.Resource{Kind: "network", Name: n.Name, Driver: n.Driver, Detail: detail, Managed: managed["network:"+n.Name], Used: usedNets[n.Name]})
-		}
+	if err := s.podGet(ctx, "/networks/json", &nets); err != nil {
+		return nil, err
 	}
+
 	var vols []struct {
 		Name       string `json:"Name"`
 		Driver     string `json:"Driver"`
 		Mountpoint string `json:"Mountpoint"`
 	}
-	if err := s.podGet(ctx, "/volumes/json", &vols); err == nil {
-		for _, v := range vols {
-			out = append(out, api.Resource{Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint, Managed: managed["volume:"+v.Name], Used: usedVols[v.Name]})
-		}
+	if err := s.podGet(ctx, "/volumes/json", &vols); err != nil {
+		return nil, err
 	}
+
 	var imgs []struct {
 		RepoTags []string `json:"RepoTags"`
 		Size     int64    `json:"Size"`
 	}
-	if err := s.podGet(ctx, "/images/json", &imgs); err == nil {
-		for _, im := range imgs {
-			name := imageName(im.RepoTags)
-			if name == "" {
-				continue // skip dangling/intermediate images
-			}
-			out = append(out, api.Resource{Kind: "image", Name: name, Detail: humanBytes(im.Size), Used: usedImgs[name]})
+	if err := s.podGet(ctx, "/images/json", &imgs); err != nil {
+		return nil, err
+	}
+
+	netNames := make([]string, len(nets))
+	for i, n := range nets {
+		netNames[i] = n.Name
+	}
+	usedNets, usedVols, usedImgs := s.resourceUsage(ctx, netNames)
+
+	out := []api.Resource{}
+	for _, n := range nets {
+		detail := ""
+		if len(n.Subnets) > 0 {
+			detail = n.Subnets[0].Subnet
 		}
+		out = append(out, api.Resource{
+			Kind: "network", Name: n.Name, Driver: n.Driver, Detail: detail,
+			Managed: managed["network:"+n.Name], Used: usedNets[n.Name],
+		})
+	}
+	for _, v := range vols {
+		out = append(out, api.Resource{
+			Kind: "volume", Name: v.Name, Driver: v.Driver, Detail: v.Mountpoint,
+			Managed: managed["volume:"+v.Name], Used: usedVols[v.Name],
+		})
+	}
+	for _, im := range imgs {
+		name := imageName(im.RepoTags)
+		if name == "" {
+			continue // skip dangling/intermediate images
+		}
+		out = append(out, api.Resource{
+			Kind: "image", Name: name, Detail: humanBytes(im.Size), Used: usedImgs[name],
+		})
 	}
 	return out, nil
 }
@@ -654,7 +1266,7 @@ func (s *Scope) Resources(ctx context.Context) ([]api.Resource, error) {
 // reference, so a resource row shows used vs unused without a per-row inspect:
 // volumes from `system df` Links, images from container Image (a repo:tag),
 // networks by inspecting each for attached containers. Best-effort.
-func (s *Scope) resourceUsage(ctx context.Context) (nets, vols, imgs map[string]bool) {
+func (s *Scope) resourceUsage(ctx context.Context, netNames []string) (nets, vols, imgs map[string]bool) {
 	nets, vols, imgs = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var df struct {
 		Volumes []struct {
@@ -679,17 +1291,12 @@ func (s *Scope) resourceUsage(ctx context.Context) (nets, vols, imgs map[string]
 			}
 		}
 	}
-	var nl []struct {
-		Name string `json:"name"`
-	}
-	if err := s.podGet(ctx, "/networks/json", &nl); err == nil {
-		for _, n := range nl {
-			var inspected struct {
-				Containers map[string]any `json:"containers"`
-			}
-			if err := s.podGet(ctx, "/networks/"+n.Name+"/json", &inspected); err == nil && len(inspected.Containers) > 0 {
-				nets[n.Name] = true
-			}
+	for _, name := range netNames {
+		var inspected struct {
+			Containers map[string]any `json:"containers"`
+		}
+		if err := s.podGet(ctx, "/networks/"+url.PathEscape(name)+"/json", &inspected); err == nil && len(inspected.Containers) > 0 {
+			nets[name] = true
 		}
 	}
 	return nets, vols, imgs
@@ -747,7 +1354,7 @@ func bytesHasFirstNonSpace(b []byte, c byte) bool {
 	return false
 }
 
-// Stats returns a resource sample per container. Podman ≥5 wraps the report as
+// Stats returns a resource sample per container. Podman >=5 wraps the report as
 // {"Error":...,"Stats":[...]}; older versions returned a bare array.
 func (s *Scope) Stats(ctx context.Context) ([]api.Stat, error) {
 	body, err := s.podGetRaw(ctx, "/containers/stats?stream=false")

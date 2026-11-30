@@ -1,16 +1,25 @@
 # rookery-agent as a Quadlet container — one per host, run rootful. It serves
 # the system scope and every user's rootless scope, so it bind-mounts the host
 # bits needed to reach them: the rootful podman socket + system quadlet dir,
-# host systemd + D-Bus (for `systemctl --user --machine user@.host`), passwd +
-# homes + per-user runtime dirs. Same mount recipe as the rookery control
-# plane, minus the web UI.
+# host systemd + D-Bus (for setuid `systemctl --user`), passwd + homes +
+# per-user runtime dirs. Same mount recipe as the rookery control plane, minus
+# the web UI.
 #
 #   install -Dm600 /dev/stdin /etc/rookery-agent/token   # paste the shared token
 #   loginctl enable-linger <each managed user>
 #   install to /etc/containers/systemd/ then: systemctl daemon-reload && systemctl start rookery-agent
 #
-# Set ROOKERY_AGENT_LISTEN to the host's tailnet/LAN IP so it isn't exposed on
-# a public interface; the token still guards every request.
+# By default the agent listens on 127.0.0.1:7666 (loopback only). To expose it
+# to a remote control plane:
+#   1. Preferred (TLS 1.3 / optional mTLS):
+#        Environment=ROOKERY_AGENT_LISTEN=<host-or-lan-ip>:7666
+#        Environment=ROOKERY_AGENT_TLS_CERT=/etc/rookery-agent/tls.crt
+#        Environment=ROOKERY_AGENT_TLS_KEY=/etc/rookery-agent/tls.key
+#        # Optional mTLS:
+#        # Environment=ROOKERY_AGENT_TLS_CLIENT_CA=/etc/rookery-agent/ca.crt
+#   2. Encrypted overlay only (WireGuard / Tailscale IP, never 0.0.0.0):
+#        Environment=ROOKERY_AGENT_LISTEN=<tailscale-or-wg-ip>:7666
+#        Environment=ROOKERY_AGENT_ALLOW_INSECURE_HTTP=true
 
 [Unit]
 Description=Rookery agent — serves every scope on this host to a Rookery control plane
@@ -20,16 +29,20 @@ After=network-online.target
 [Container]
 Image=ghcr.io/rookerylabs/rookery-agent:latest
 ContainerName=rookery-agent
-# Override per host with a drop-in or edit: bind the tailnet/LAN IP, not 0.0.0.0.
-Environment=ROOKERY_AGENT_LISTEN=0.0.0.0:7666
+# Default loopback-only bind. See header comments for TLS or WireGuard/Tailscale.
+Environment=ROOKERY_AGENT_LISTEN=127.0.0.1:7666
 Environment=ROOKERY_AGENT_TOKEN_FILE=/etc/rookery-agent/token
+# Environment=ROOKERY_AGENT_TLS_CERT=/etc/rookery-agent/tls.crt
+# Environment=ROOKERY_AGENT_TLS_KEY=/etc/rookery-agent/tls.key
+# Environment=ROOKERY_AGENT_TLS_CLIENT_CA=/etc/rookery-agent/ca.crt
+# Environment=ROOKERY_AGENT_ALLOW_INSECURE_HTTP=true
 Network=host
 Volume=/etc/rookery-agent:/etc/rookery-agent:ro
 # System scope: rootful podman + the system quadlet dir (writable, to edit).
 Volume=/run/podman/podman.sock:/run/podman/podman.sock
 Volume=/etc/containers/systemd:/etc/containers/systemd
-# Host systemd + D-Bus so systemctl (and --user --machine) reach the host's
-# managers; --pid=host is required for the systemd private socket / --machine.
+# Host systemd + D-Bus so systemctl reaches the host's managers; --pid=host is
+# required for the systemd private socket.
 Volume=/run/systemd:/run/systemd
 Volume=/run/dbus:/run/dbus
 PodmanArgs=--pid=host --uts=host

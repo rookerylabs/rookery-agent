@@ -1,3 +1,4 @@
 /rookery-agent
 *.out
 /dist/
+.worktrees/
