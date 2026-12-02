@@ -67,13 +67,15 @@ requires `Authorization: Bearer <token>`.
 | Method | Path | Returns |
 |--------|------|---------|
 | GET | `/v1/healthz` | liveness (no auth) |
-| GET | `/v1/scopes` | `HostInfo` — host identity + all scopes |
-| GET | `/v1/units?scope=` | `[]Unit` — Quadlet units + live systemd status |
+| GET | `/v1/scopes` | `HostInfo` — host identity, dynamically refreshed scopes, and detected overlay mesh status (Tailscale/Headscale, NetBird, ZeroTier) |
+| GET | `/v1/units?scope=` | `[]Unit` — recursive Quadlet units (including subdirectories + symlinked folders) with live systemd status |
 | GET | `/v1/containers?scope=` | `[]Container` |
 | GET | `/v1/stats?scope=` | `[]Stat` |
 | GET | `/v1/resources?scope=` | `[]Resource` — networks/volumes/images |
 | GET | `/v1/resources/inspect?scope=&kind=&name=` | raw podman inspect JSON for network\|volume\|image |
 | DELETE | `/v1/resources?scope=&kind=&name=` | remove network\|volume\|image |
+| POST | `/v1/images/prune?scope=&all=` | `PruneResult` — prune dangling or all unused images |
+| GET / POST / DELETE | `/v1/secrets?scope=` | list, create (stdin-piped value), or remove Podman secrets |
 | GET | `/v1/metrics` | `HostMetrics` — host CPU/mem/load/disk/net |
 | GET | `/v1/gpus` | `[]GPUDevice` |
 | GET | `/v1/units/{name}/file?scope=` | raw Quadlet file |
@@ -81,6 +83,7 @@ requires `Authorization: Bearer <token>`.
 | DELETE | `/v1/units/{name}/file?scope=` | remove file + daemon-reload |
 | GET | `/v1/units/{name}/logs?scope=&lines=&since=` | journal tail (`lines` capped to `1..10000`) |
 | POST | `/v1/units/{name}/validate?scope=` | `ValidateResult` — host generator verdict (available/valid/output/issues) |
+| POST | `/v1/units/{name}/update?scope=` | `UpdateResult` — pull referenced image and restart unit |
 | POST | `/v1/units/{name}/{action}?scope=` | start\|stop\|restart\|enable\|disable (Quadlet units only) |
 | POST | `/v1/daemon-reload?scope=` | re-run the Quadlet generator |
 

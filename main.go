@@ -36,11 +36,12 @@ import (
 	api "github.com/rookerylabs/rookery-agent-api"
 )
 
-var agentVersion = "0.7.0-dev"
+var agentVersion = "0.5.0"
 
 const (
 	maxRequestBodyBytes = 1 << 20 // 1 MiB
 	opTimeout           = 30 * time.Second
+	updateTimeout       = 5 * time.Minute
 	gpuTimeout          = 10 * time.Second
 	shutdownTimeout     = 10 * time.Second
 )
@@ -109,8 +110,7 @@ func main() {
 
 	host := discoverScopes(*sysQuadlet, *sysSock)
 	hostname, _ := os.Hostname()
-	labels := make([]string, len(host.order))
-	copy(labels, host.order)
+	labels := host.Labels()
 	if os.Geteuid() != 0 {
 		slog.Warn("not running as root — serving only this user's scope; run as root to cover all scopes")
 	}
@@ -130,7 +130,7 @@ func main() {
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -257,11 +257,16 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET "+api.PathMetrics, s.auth(s.handleMetrics))
 	mux.HandleFunc("GET "+api.PathGPUs, s.auth(s.handleGPUs))
 	mux.HandleFunc("POST "+api.PathDaemonReload, s.auth(s.handleDaemonReload))
+	mux.HandleFunc("POST "+api.PathImagesPrune, s.auth(s.handlePruneImages))
+	mux.HandleFunc("GET "+api.PathSecrets, s.auth(s.handleListSecrets))
+	mux.HandleFunc("POST "+api.PathSecrets, s.auth(s.handleCreateSecret))
+	mux.HandleFunc("DELETE "+api.PathSecrets, s.auth(s.handleDeleteSecret))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleGetFile))
 	mux.HandleFunc("PUT "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handlePutFile))
 	mux.HandleFunc("DELETE "+api.PathUnitsPrefix+"{name}/file", s.auth(s.handleDeleteFile))
 	mux.HandleFunc("GET "+api.PathUnitsPrefix+"{name}/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/validate", s.auth(s.handleValidate))
+	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}"+api.SubUpdate, s.auth(s.handleUpdateUnit))
 	mux.HandleFunc("POST "+api.PathUnitsPrefix+"{name}/{action}", s.auth(s.handleAction))
 	return mux
 }
@@ -299,10 +304,16 @@ func (s *server) scope(w http.ResponseWriter, r *http.Request) *Scope {
 }
 
 func (s *server) handleScopes(w http.ResponseWriter, r *http.Request) {
-	info := api.HostInfo{Host: s.hostname, AgentVersion: agentVersion, WireVersion: api.Version}
-	for _, id := range s.host.order {
+	s.host.Refresh()
+	info := api.HostInfo{
+		Host:         s.hostname,
+		AgentVersion: agentVersion,
+		WireVersion:  api.Version,
+		Mesh:         detectMesh(r.Context()),
+	}
+	for _, sc := range s.host.List() {
 		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-		info.Scopes = append(info.Scopes, s.host.scopes[id].Summary(ctx))
+		info.Scopes = append(info.Scopes, sc.Summary(ctx))
 		cancel()
 	}
 	writeJSON(w, info)
@@ -575,6 +586,133 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, res)
 }
 
+func (s *server) handleUpdateUnit(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	name := r.PathValue("name")
+	ctx, cancel := context.WithTimeout(r.Context(), updateTimeout)
+	defer cancel()
+	res, err := sc.UpdateUnit(ctx, name)
+	if err != nil {
+		slog.Info("audit", "op", "update_unit", "scope", sc.ID, "unit", name, "image", res.Image, "remote", r.RemoteAddr, "ok", false)
+		var valErr *validationError
+		if errors.As(err, &valErr) {
+			res.Error = valErr.msg
+			writeJSONStatus(w, http.StatusBadRequest, res)
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			res.Error = "not found"
+			writeJSONStatus(w, http.StatusNotFound, res)
+			return
+		}
+		slog.Error("unit update failed", "scope", sc.ID, "unit", name, "image", res.Image, "error", err)
+		if res.Image == "" {
+			res.Error = "internal error"
+			writeJSONStatus(w, http.StatusInternalServerError, res)
+			return
+		}
+		if res.Error == "" {
+			res.Error = "unit update failed"
+		}
+		writeJSONStatus(w, http.StatusBadGateway, res)
+		return
+	}
+	slog.Info("audit", "op", "update_unit", "scope", sc.ID, "unit", name, "image", res.Image, "remote", r.RemoteAddr, "ok", true)
+	writeJSON(w, res)
+}
+
+func (s *server) handlePruneImages(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	pruneAll := false
+	if rawAll := r.URL.Query().Get(api.AllParam); rawAll != "" {
+		b, err := strconv.ParseBool(rawAll)
+		if err != nil {
+			slog.Info("audit", "op", "prune_images", "scope", sc.ID, "all", rawAll, "remote", r.RemoteAddr, "ok", false)
+			httpErrCode(w, http.StatusBadRequest, "invalid all parameter")
+			return
+		}
+		pruneAll = b
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
+	defer cancel()
+	res, err := sc.PruneImages(ctx, pruneAll)
+	if err != nil {
+		slog.Info("audit", "op", "prune_images", "scope", sc.ID, "all", pruneAll, "remote", r.RemoteAddr, "ok", false)
+		httpErr(w, r, err)
+		return
+	}
+	slog.Info("audit", "op", "prune_images", "scope", sc.ID, "all", pruneAll, "deleted", len(res.Deleted), "reclaimed_bytes", res.ReclaimedBytes, "remote", r.RemoteAddr, "ok", true)
+	writeJSON(w, res)
+}
+
+func (s *server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
+	defer cancel()
+	secrets, err := sc.ListSecrets(ctx)
+	if err != nil {
+		httpErr(w, r, err)
+		return
+	}
+	writeJSON(w, secrets)
+}
+
+func (s *server) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		slog.Info("audit", "op", "create_secret", "scope", sc.ID, "remote", r.RemoteAddr, "ok", false)
+		httpInternalErr(w, r, err)
+		return
+	}
+	var req api.SecretCreate
+	if err := json.Unmarshal(body, &req); err != nil {
+		slog.Info("audit", "op", "create_secret", "scope", sc.ID, "remote", r.RemoteAddr, "ok", false)
+		httpErrCode(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
+	defer cancel()
+	sec, err := sc.CreateSecret(ctx, req.Name, req.Value)
+	if err != nil {
+		slog.Info("audit", "op", "create_secret", "scope", sc.ID, "name", req.Name, "remote", r.RemoteAddr, "ok", false)
+		httpErr(w, r, err)
+		return
+	}
+	slog.Info("audit", "op", "create_secret", "scope", sc.ID, "name", req.Name, "remote", r.RemoteAddr, "ok", true)
+	writeJSON(w, sec)
+}
+
+func (s *server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
+	sc := s.scope(w, r)
+	if sc == nil {
+		return
+	}
+	name := r.URL.Query().Get(api.NameParam)
+	ctx, cancel := context.WithTimeout(r.Context(), opTimeout)
+	defer cancel()
+	if err := sc.DeleteSecret(ctx, name); err != nil {
+		slog.Info("audit", "op", "delete_secret", "scope", sc.ID, "name", name, "remote", r.RemoteAddr, "ok", false)
+		httpErr(w, r, err)
+		return
+	}
+	slog.Info("audit", "op", "delete_secret", "scope", sc.ID, "name", name, "remote", r.RemoteAddr, "ok", true)
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
 func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
 func writeJSONStatus(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -615,8 +753,15 @@ func httpErrCode(w http.ResponseWriter, code int, msg string) {
 
 // run executes a command and returns stdout, folding stderr into the error.
 func run(ctx context.Context, name string, args ...string) (string, error) {
+	return runWithStdin(ctx, nil, name, args...)
+}
+
+func runWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = sanitizedEnv()
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	stdout := &limitedBuffer{limit: maxSubprocessOutputBytes}
 	stderr := &limitedBuffer{limit: maxSubprocessOutputBytes}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

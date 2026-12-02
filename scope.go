@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -245,14 +246,28 @@ func verifyPeerCred(conn net.Conn, expectedUID int) error {
 }
 
 // Host is every scope the agent serves, keyed by Scope.ID.
+// Safe for concurrent use across HTTP requests and dynamic refreshes.
 type Host struct {
-	scopes map[string]*Scope
-	order  []string
+	mu         sync.RWMutex
+	scopes     map[string]*Scope
+	order      []string
+	sysQuadlet string
+	sysSock    string
+	refreshFn  func(sysQuadlet, sysSock string) []*Scope
 }
 
 func (h *Host) add(s *Scope) {
 	if s == nil || s.ID == "" {
 		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.addLocked(s)
+}
+
+func (h *Host) addLocked(s *Scope) {
+	if h.scopes == nil {
+		h.scopes = map[string]*Scope{}
 	}
 	if _, exists := h.scopes[s.ID]; exists {
 		return
@@ -262,14 +277,103 @@ func (h *Host) add(s *Scope) {
 }
 
 // Get returns the scope for an ID, or nil.
-func (h *Host) Get(id string) *Scope { return h.scopes[id] }
+func (h *Host) Get(id string) *Scope {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.scopes[id]
+}
+
+// List returns a snapshot of all configured scopes in deterministic order.
+func (h *Host) List() []*Scope {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]*Scope, 0, len(h.order))
+	for _, id := range h.order {
+		if sc := h.scopes[id]; sc != nil {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// Labels returns a snapshot of all scope IDs in deterministic order.
+func (h *Host) Labels() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]string, len(h.order))
+	copy(out, h.order)
+	return out
+}
+
+// Refresh re-discovers host scopes when the host was constructed via
+// discoverScopes (sysQuadlet and sysSock configured). Existing unchanged scopes
+// are preserved so their HTTP transports keep pooled connections; newly added
+// rootless users appear without restarting the agent.
+func (h *Host) Refresh() {
+	h.mu.RLock()
+	sysQuadlet := h.sysQuadlet
+	sysSock := h.sysSock
+	fn := h.refreshFn
+	h.mu.RUnlock()
+
+	if fn == nil {
+		if sysQuadlet == "" || sysSock == "" {
+			return
+		}
+		fn = discoverScopeList
+	}
+	fresh := fn(sysQuadlet, sysSock)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nextScopes := make(map[string]*Scope, len(fresh))
+	nextOrder := make([]string, 0, len(fresh))
+	for _, cand := range fresh {
+		if cand == nil || cand.ID == "" {
+			continue
+		}
+		if _, dup := nextScopes[cand.ID]; dup {
+			continue
+		}
+		if prev, ok := h.scopes[cand.ID]; ok && sameScopeIdentity(prev, cand) {
+			nextScopes[cand.ID] = prev
+		} else {
+			nextScopes[cand.ID] = cand
+		}
+		nextOrder = append(nextOrder, cand.ID)
+	}
+	h.scopes = nextScopes
+	h.order = nextOrder
+}
+
+func sameScopeIdentity(a, b *Scope) bool {
+	return a.ID == b.ID &&
+		a.User == b.User &&
+		a.System == b.System &&
+		a.UID == b.UID &&
+		a.GID == b.GID &&
+		a.Home == b.Home &&
+		a.QuadletDir == b.QuadletDir &&
+		a.sock == b.sock
+}
 
 // discoverScopes enumerates the host's scopes. As root: the system scope plus
 // every human user (uid >= 1000) with a Quadlet tree — that user's rootless
 // session. As non-root: only this process's own scope, so a user can still run
 // an agent for just themselves.
 func discoverScopes(systemQuadlet, systemSock string) *Host {
-	h := &Host{scopes: map[string]*Scope{}}
+	h := &Host{
+		scopes:     map[string]*Scope{},
+		sysQuadlet: systemQuadlet,
+		sysSock:    systemSock,
+	}
+	for _, sc := range discoverScopeList(systemQuadlet, systemSock) {
+		h.addLocked(sc)
+	}
+	return h
+}
+
+func discoverScopeList(systemQuadlet, systemSock string) []*Scope {
 	if os.Geteuid() != 0 {
 		uid := os.Getuid()
 		gid := os.Getgid()
@@ -289,12 +393,15 @@ func discoverScopes(systemQuadlet, systemSock string) *Host {
 				home = u.HomeDir
 			}
 		}
-		h.add(newScope(username, username, false, uid, gid, home,
-			filepath.Join(home, ".config", "containers", "systemd"),
-			userSock(uid)))
-		return h
+		return []*Scope{
+			newScope(username, username, false, uid, gid, home,
+				filepath.Join(home, ".config", "containers", "systemd"),
+				userSock(uid)),
+		}
 	}
-	h.add(newScope(api.SystemScopeID, "", true, 0, 0, "/root", systemQuadlet, systemSock))
+	out := []*Scope{
+		newScope(api.SystemScopeID, "", true, 0, 0, "/root", systemQuadlet, systemSock),
+	}
 	for _, u := range quadletUsers() {
 		uid, err := strconv.Atoi(u.Uid)
 		if err != nil || uid < 0 {
@@ -304,11 +411,11 @@ func discoverScopes(systemQuadlet, systemSock string) *Host {
 		if err != nil || gid < 0 {
 			continue
 		}
-		h.add(newScope(u.Username, u.Username, false, uid, gid, u.HomeDir,
+		out = append(out, newScope(u.Username, u.Username, false, uid, gid, u.HomeDir,
 			filepath.Join(u.HomeDir, ".config", "containers", "systemd"),
 			userSock(uid)))
 	}
-	return h
+	return out
 }
 
 func userSock(uid int) string {
@@ -529,6 +636,144 @@ func unitOf(name string) (kind, service string, ok bool) {
 	return m.kind, stem + m.suffix, true
 }
 
+const (
+	maxDiscoverDepth   = 8
+	maxDiscoverEntries = 4096
+)
+
+type dirID struct {
+	dev uint64
+	ino uint64
+}
+
+type discoverNode struct {
+	realDir string
+	subdir  string
+	depth   int
+}
+
+func fileDirID(fi os.FileInfo) (dirID, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return dirID{}, false
+	}
+	return dirID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+}
+
+func verifyFileOwner(fi os.FileInfo, checkOwner bool, uid int) error {
+	if !checkOwner {
+		return nil
+	}
+	owner, err := statUID(fi)
+	if err != nil {
+		return err
+	}
+	if owner != uint32(uid) {
+		return fmt.Errorf("path owned by uid %d, expected %d", owner, uid)
+	}
+	return nil
+}
+
+// resolveSubdir validates whether a directory entry (either a real directory or
+// a symlink pointing to a directory) may be traversed during Quadlet discovery.
+// Hidden directories (leading ".") and symlinked files are rejected. When
+// checkOwner is true (rootful agent scanning a user scope), the resolved target
+// directory must be owned by uid.
+func resolveSubdir(parentRealDir, entryName string, lfi os.FileInfo, checkOwner bool, uid int) (string, os.FileInfo, bool) {
+	if strings.HasPrefix(entryName, ".") {
+		return "", nil, false
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		candidate := filepath.Join(parentRealDir, entryName)
+		tfi, err := os.Stat(candidate)
+		if err != nil || !tfi.IsDir() {
+			return "", nil, false
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			return "", nil, false
+		}
+		rfi, err := os.Lstat(resolved)
+		if err != nil || !rfi.IsDir() || rfi.Mode()&os.ModeSymlink != 0 {
+			return "", nil, false
+		}
+		if err := verifyFileOwner(rfi, checkOwner, uid); err != nil {
+			return "", nil, false
+		}
+		return resolved, rfi, true
+	}
+	if lfi.IsDir() {
+		if err := verifyFileOwner(lfi, checkOwner, uid); err != nil {
+			return "", nil, false
+		}
+		return filepath.Join(parentRealDir, entryName), lfi, true
+	}
+	return "", nil, false
+}
+
+func readDirSorted(root *os.Root) ([]os.DirEntry, error) {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
+}
+
+func (s *Scope) openVerifiedDir(dir string) (*os.Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !s.System && os.Geteuid() == 0 {
+		fi, err := root.Lstat(".")
+		if err != nil {
+			_ = root.Close()
+			return nil, err
+		}
+		if !fi.IsDir() || verifyFileOwner(fi, true, s.UID) != nil {
+			_ = root.Close()
+			return nil, fmt.Errorf("quadlet dir ownership verification failed")
+		}
+	}
+	return root, nil
+}
+
+func (s *Scope) openUnitDir(name string, create bool) (*os.Root, error) {
+	quadRoot, err := s.openQuadletRoot(create)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := quadRoot.Lstat(name); err == nil {
+		return quadRoot, nil
+	} else if !os.IsNotExist(err) {
+		_ = quadRoot.Close()
+		return nil, err
+	}
+
+	units, err := s.discover()
+	if err != nil {
+		_ = quadRoot.Close()
+		return nil, err
+	}
+	for _, u := range units {
+		if u.Name == name && u.Subdir != "" {
+			parentRoot, openErr := s.openVerifiedDir(filepath.Dir(u.Path))
+			_ = quadRoot.Close()
+			if openErr != nil {
+				return nil, openErr
+			}
+			return parentRoot, nil
+		}
+	}
+	return quadRoot, nil
+}
+
 func (s *Scope) discover() ([]api.Unit, error) {
 	root, err := s.openQuadletRoot(false)
 	if os.IsNotExist(err) {
@@ -539,41 +784,118 @@ func (s *Scope) discover() ([]api.Unit, error) {
 	}
 	defer root.Close()
 
-	dirFile, err := root.Open(".")
+	rootInfo, err := root.Lstat(".")
 	if err != nil {
 		return nil, err
 	}
-	defer dirFile.Close()
+	checkOwner := !s.System && os.Geteuid() == 0
 
-	entries, err := dirFile.ReadDir(-1)
-	if err != nil {
-		return nil, err
+	visited := map[dirID]bool{}
+	if id, ok := fileDirID(rootInfo); ok {
+		visited[id] = true
 	}
+	seenNames := map[string]bool{}
 	var units []api.Unit
-	for _, e := range entries {
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		if e.Type() == 0 {
-			fi, err := root.Lstat(e.Name())
-			if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+
+	queue := []discoverNode{{realDir: s.QuadletDir, subdir: "", depth: 0}}
+	totalEntries := 0
+
+	for len(queue) > 0 && totalEntries < maxDiscoverEntries {
+		node := queue[0]
+		queue = queue[1:]
+
+		var (
+			dirRoot *os.Root
+			closeIt bool
+		)
+		if node.depth == 0 {
+			dirRoot = root
+		} else {
+			var openErr error
+			dirRoot, openErr = s.openVerifiedDir(node.realDir)
+			if openErr != nil {
 				continue
 			}
-		} else if !e.Type().IsRegular() {
+			closeIt = true
+		}
+
+		entries, readErr := readDirSorted(dirRoot)
+		if readErr != nil {
+			if closeIt {
+				_ = dirRoot.Close()
+			}
+			if node.depth == 0 {
+				return nil, readErr
+			}
 			continue
 		}
-		if validUnitName(e.Name()) != nil {
-			continue
+
+		for _, e := range entries {
+			if totalEntries >= maxDiscoverEntries {
+				break
+			}
+			totalEntries++
+
+			name := e.Name()
+			fi, lstatErr := dirRoot.Lstat(name)
+			if lstatErr != nil {
+				continue
+			}
+
+			if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				if node.depth < maxDiscoverDepth {
+					if realSub, subInfo, ok := resolveSubdir(node.realDir, name, fi, checkOwner, s.UID); ok {
+						if id, hasID := fileDirID(subInfo); hasID {
+							if visited[id] {
+								continue
+							}
+							visited[id] = true
+						}
+						nextSub := name
+						if node.subdir != "" {
+							nextSub = node.subdir + "/" + name
+						}
+						queue = append(queue, discoverNode{
+							realDir: realSub,
+							subdir:  nextSub,
+							depth:   node.depth + 1,
+						})
+					}
+				}
+				continue
+			}
+
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				continue
+			}
+			if err := verifyFileOwner(fi, checkOwner, s.UID); err != nil {
+				continue
+			}
+			if validUnitName(name) != nil {
+				continue
+			}
+			kind, service, ok := unitOf(name)
+			if !ok {
+				continue
+			}
+			if seenNames[name] {
+				continue
+			}
+			seenNames[name] = true
+			units = append(units, api.Unit{
+				Name:    name,
+				Kind:    kind,
+				Subdir:  node.subdir,
+				Service: service,
+				Path:    filepath.Join(node.realDir, name),
+			})
 		}
-		kind, service, ok := unitOf(e.Name())
-		if !ok {
-			continue
+
+		if closeIt {
+			_ = dirRoot.Close()
 		}
-		units = append(units, api.Unit{
-			Name: e.Name(), Kind: kind, Service: service,
-			Path: filepath.Join(s.QuadletDir, e.Name()),
-		})
 	}
+
 	sort.Slice(units, func(i, j int) bool { return units[i].Name < units[j].Name })
 	return units, nil
 }
@@ -618,6 +940,10 @@ func (s *Scope) systemctl(ctx context.Context, args ...string) (string, error) {
 // so `systemctl --user` / `journalctl --user` connect to that user's manager
 // socket directly. When running as root, the agent drops to the user's uid/gid.
 func (s *Scope) runAsUser(ctx context.Context, name string, args ...string) (string, error) {
+	return s.runAsUserWithStdin(ctx, nil, name, args...)
+}
+
+func (s *Scope) runAsUserWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -630,6 +956,9 @@ func (s *Scope) runAsUser(ctx context.Context, name string, args ...string) (str
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
 		"HOME=" + s.Home,
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 	stdout := &limitedBuffer{limit: maxSubprocessOutputBytes}
 	stderr := &limitedBuffer{limit: maxSubprocessOutputBytes}
@@ -706,11 +1035,13 @@ func (s *Scope) ReadFile(name string) ([]byte, error) {
 	if err := validUnitName(name); err != nil {
 		return nil, err
 	}
-	root, err := s.openQuadletRoot(false)
+	root, err := s.openUnitDir(name, false)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
+
+	checkOwner := !s.System && os.Geteuid() == 0
 
 	fi, err := root.Lstat(name)
 	if err != nil {
@@ -718,6 +1049,9 @@ func (s *Scope) ReadFile(name string) ([]byte, error) {
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("refusing symlink or non-regular file %q", name)
+	}
+	if err := verifyFileOwner(fi, checkOwner, s.UID); err != nil {
+		return nil, fmt.Errorf("refusing file %q: %w", name, err)
 	}
 
 	dirFile, err := root.Open(".")
@@ -740,6 +1074,9 @@ func (s *Scope) ReadFile(name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("refusing non-regular file %q", name)
 	}
+	if err := verifyFileOwner(fi, checkOwner, s.UID); err != nil {
+		return nil, fmt.Errorf("refusing file %q: %w", name, err)
+	}
 	return readLimited(f, maxQuadletReadBytes)
 }
 
@@ -752,21 +1089,28 @@ func randomTempName() (string, error) {
 }
 
 // WriteFile writes a Quadlet file atomically with mode 0o600 inside a pinned
-// directory root. For a user scope when running as root, ownership is set on
-// the open temp file descriptor (with s.UID and s.GID) before Close and Rename.
+// directory root. If name already exists in a subdirectory of QuadletDir, it
+// updates that file in place; brand-new unit names write to QuadletDir root.
+// For a user scope when running as root, ownership is set on the open temp file
+// descriptor (with s.UID and s.GID) before Close and Rename.
 func (s *Scope) WriteFile(name string, data []byte) error {
 	if err := validUnitName(name); err != nil {
 		return err
 	}
-	root, err := s.openQuadletRoot(true)
+	root, err := s.openUnitDir(name, true)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 
+	checkOwner := !s.System && os.Geteuid() == 0
+
 	if fi, err := root.Lstat(name); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", name)
+		}
+		if err := verifyFileOwner(fi, checkOwner, s.UID); err != nil {
+			return fmt.Errorf("refusing to overwrite file %q: %w", name, err)
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -812,6 +1156,9 @@ func (s *Scope) WriteFile(name string, data []byte) error {
 	if fi, err := root.Lstat(name); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return fmt.Errorf("refusing to overwrite symlink or non-regular file %q", name)
+		}
+		if err := verifyFileOwner(fi, checkOwner, s.UID); err != nil {
+			return fmt.Errorf("refusing to overwrite file %q: %w", name, err)
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -986,7 +1333,7 @@ func (s *Scope) RemoveFile(name string) error {
 	if err := validUnitName(name); err != nil {
 		return err
 	}
-	root, err := s.openQuadletRoot(false)
+	root, err := s.openUnitDir(name, false)
 	if err != nil {
 		return err
 	}
@@ -998,6 +1345,9 @@ func (s *Scope) RemoveFile(name string) error {
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return fmt.Errorf("refusing to remove symlink or non-regular file %q", name)
+	}
+	if err := verifyFileOwner(fi, !s.System && os.Geteuid() == 0, s.UID); err != nil {
+		return fmt.Errorf("refusing to remove file %q: %w", name, err)
 	}
 	return root.Remove(name)
 }
@@ -1100,6 +1450,23 @@ func (s *Scope) podGetRaw(ctx context.Context, path string) ([]byte, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("podman GET %s: %s", path, resp.Status)
+	}
+	return readLimited(resp.Body, maxPodmanRespBytes)
+}
+
+func (s *Scope) podPostRaw(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://d/v5.0.0/libpod"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.pod.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("podman POST %s: %s: %s", path, resp.Status, bytes.TrimSpace(body))
 	}
 	return readLimited(resp.Body, maxPodmanRespBytes)
 }
